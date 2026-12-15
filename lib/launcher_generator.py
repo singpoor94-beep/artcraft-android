@@ -6852,6 +6852,13 @@ let make: MakeServer = Arc::new(move || {
         src_audio = src / "apps" / app / "src" / filename
         if src_audio.is_file():
             shutil.copy2(src_audio, staging_dir / "src" / filename)
+            if app == "effectcraft":
+                import importlib.util as _ilu, pathlib as _pl
+                _spec = _ilu.spec_from_file_location("_ec_sync", _pl.Path(__file__).resolve().parent / "patch_effectcraft_audio_sync.py")
+                _ec_sync = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_ec_sync)
+                _ec_sync.patch_audio_out(staging_dir / "src" / filename)
+                _ec_sync.patch_ui_audio_clock(src)
     (staging_dir / "src" / "lib.rs").write_text(entry)
     (staging_dir / ".artcraft-android-builder-generated").write_text(
         GENERATOR_VERSION + "\n"
