@@ -77,6 +77,7 @@ def patch_ui_audio_clock(src_root: Path) -> None:
     audio_rs = src_root / "crates" / "ui-egui" / "src" / "audio.rs"
     if not audio_rs.is_file():
         return
+    _run_boa_android_patch(src_root)
     text = audio_rs.read_text(encoding="utf-8")
     old_call = "clock_sample(&self.span, self.feed.consumed(), self.device.latency_frames())"
     new_call = "clock_sample(&self.span, self.feed.consumed(), self.device.latency_frames().min(self.rate as u64))"
@@ -85,3 +86,14 @@ def patch_ui_audio_clock(src_root: Path) -> None:
     if old_call not in text:
         raise RuntimeError(f"Expected clock_sample call missing in {audio_rs}")
     audio_rs.write_text(text.replace(old_call, new_call, 1), encoding="utf-8")
+
+
+def _run_boa_android_patch(src_root: Path) -> None:
+    import importlib.util as _ilu
+    boa_script = Path(__file__).resolve().parent / "patch_effectcraft_boa_android.py"
+    if not boa_script.is_file():
+        raise RuntimeError(f"Missing Boa Android patcher: {boa_script}")
+    spec = _ilu.spec_from_file_location("_ec_boa", boa_script)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.patch_repo(src_root)
