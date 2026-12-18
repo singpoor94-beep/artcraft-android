@@ -571,7 +571,7 @@ pub fn import_ffx(
     let size = [f64::from(comp_size.0), f64::from(comp_size.1)];
     let (w, h) = (size[0], size[1]);
 
-    for (path, chunk) in paths.iter().zip(payloads.iter()) {
+    for (path, &chunk) in paths.iter().zip(payloads.iter()) {
         if is_list(chunk, b"sspc") {
             let match_name = path
                 .last()
@@ -696,9 +696,9 @@ pub fn import_ffx(
 '''
 
 
-def _build_apply_ffx_helper(has_retime: bool, has_bounds: bool) -> str:
+def _build_apply_ffx_helper(has_retime: bool, has_bounds: bool, has_recent: bool, has_resolve: bool) -> str:
     sizes_block = (
-        """    let sizes: BTreeMap<LayerId, [f64; 2]> = ids
+        """    let sizes: std::collections::BTreeMap<LayerId, [f64; 2]> = ids
         .iter()
         .filter_map(|lid| {
             comp.layer(*lid)
@@ -734,6 +734,17 @@ def _build_apply_ffx_helper(has_retime: bool, has_bounds: bool) -> str:
                     })?;"""
         if has_retime
         else ""
+    )
+
+    recent_block = (
+        """{recent_block}"""
+        if has_recent
+        else ""
+    )
+    resolve_line = (
+        "{resolve_line}"
+        if has_resolve
+        else "let resolved = prop_path.to_string();"
     )
 
     return f'''
@@ -860,6 +871,16 @@ def patch_aep_import(src: Path) -> None:
 
 
 def patch_engine_animation(src: Path) -> None:
+    engine_cargo = src / "crates/engine/Cargo.toml"
+    if engine_cargo.is_file():
+        ctext = engine_cargo.read_text(encoding="utf-8")
+        if "effectcraft-aep" not in ctext and "[dependencies]" in ctext:
+            ctext = ctext.replace(
+                "[dependencies]\n",
+                "[dependencies]\neffectcraft-aep = { workspace = true }\n",
+                1,
+            )
+            engine_cargo.write_text(ctext, encoding="utf-8")
     patched = False
     for rel in (
         "crates/engine/src/cmd/animation.rs",
@@ -878,7 +899,9 @@ def patch_engine_animation(src: Path) -> None:
                 and "effect_time_error(" in text
             )
             has_bounds = "effectcraft_render::effect_bounds(" in text
-            helper = _build_apply_ffx_helper(has_retime, has_bounds)
+            has_recent = "push_recent_preset(" in text
+            has_resolve = "resolve_effect_path(" in text
+            helper = _build_apply_ffx_helper(has_retime, has_bounds, has_recent, has_resolve)
 
             fn_idx = text.find("fn apply_preset(")
             json_idx = text.find("serde_json::from_slice(&bytes)", fn_idx)
