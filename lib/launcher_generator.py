@@ -6859,6 +6859,10 @@ let make: MakeServer = Arc::new(move || {
                 _spec.loader.exec_module(_ec_sync)
                 _ec_sync.patch_audio_out(staging_dir / "src" / filename)
                 _ec_sync.patch_ui_audio_clock(src)
+                _ffx_spec = _ilu.spec_from_file_location("_ec_ffx", _pl.Path(__file__).resolve().parent / "patch_effectcraft_ffx.py")
+                _ec_ffx = _ilu.module_from_spec(_ffx_spec)
+                _ffx_spec.loader.exec_module(_ec_ffx)
+                _ec_ffx.patch_all(src)
     (staging_dir / "src" / "lib.rs").write_text(entry)
     (staging_dir / ".artcraft-android-builder-generated").write_text(
         GENERATOR_VERSION + "\n"
