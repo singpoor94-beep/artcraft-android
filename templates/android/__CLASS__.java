@@ -1307,6 +1307,7 @@ public final class __CLASS__ extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        EffectCraftTools.onActivityCreate(this);
         getWindow().getDecorView().setFilterTouchesWhenObscured(true);
         setupAudioRouting();
         extractAssetsIfNeeded();
@@ -2396,3 +2397,1180 @@ public final class __CLASS__ extends NativeActivity {
         return "application/octet-stream";
     }
 }
+// === EFFECTCRAFT_MOBILE_TOOLS_BEGIN ===
+final class EffectCraftTools {
+    private static final String PREFS = "ec_mobile_tools";
+    private static final String KEY_UI_SCALE = "ui_scale";
+    private static final String KEY_MOUSE_SPEED = "mouse_speed";
+    private static final String KEY_KB_OPACITY = "kb_opacity";
+    private static final String KEY_LAST_EXIT_TS = "last_exit_ts";
+
+    private static volatile boolean sInstalled = false;
+
+    static void onActivityCreate(final android.app.Activity activity) {
+        if (activity == null) return;
+        String cls = activity.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
+        if (!cls.contains("effectcraft")) return;
+
+        android.content.SharedPreferences sp = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
+        int savedScale = sp.getInt(KEY_UI_SCALE, 75);
+        java.io.File crashDir = getCrashDir(activity);
+        if (!crashDir.exists()) crashDir.mkdirs();
+
+        try {
+            android.system.Os.setenv("EFFECTCRAFT_UI_SCALE", String.valueOf(savedScale), true);
+            android.system.Os.setenv("EFFECTCRAFT_CRASH_DIR", crashDir.getAbsolutePath(), true);
+        } catch (Throwable ignored) {}
+
+        installCrashHandlers(activity);
+
+        android.view.View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        new OverlayController(activity).attach();
+                    } catch (Throwable t) {
+                        recordCrash(activity, "OVERLAY_INIT_ERROR", stackTraceOf(t));
+                    }
+                }
+            });
+        }
+    }
+
+    static java.io.File getCrashDir(android.content.Context ctx) {
+        return new java.io.File(ctx.getFilesDir(), "crash_reports");
+    }
+
+    private static void installCrashHandlers(final android.app.Activity activity) {
+        if (!sInstalled) {
+            sInstalled = true;
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                @Override
+                public void uncaughtException(Thread thread, Throwable ex) {
+                    try {
+                        String body = "Thread: " + thread.getName() + "\n" + stackTraceOf(ex);
+                        recordCrash(activity.getApplicationContext(), "JAVA_CRASH", body);
+                    } catch (Throwable ignored) {}
+                    if (prev != null) {
+                        prev.uncaughtException(thread, ex);
+                    } else {
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                        System.exit(10);
+                    }
+                }
+            });
+        }
+        collectPendingNativeAndRustCrashes(activity);
+    }
+
+    private static void collectPendingNativeAndRustCrashes(android.app.Activity activity) {
+        java.io.File dir = getCrashDir(activity);
+        if (!dir.exists()) dir.mkdirs();
+
+        java.io.File cleanFlag = new java.io.File(dir, "clean_restart.flag");
+        boolean wasCleanRestart = cleanFlag.exists();
+        if (wasCleanRestart) {
+            cleanFlag.delete();
+        }
+
+        // 1. Collect Rust panic report written by android_main panic hook
+        java.io.File rustPanic = new java.io.File(dir, "rust_panic.txt");
+        if (rustPanic.exists() && rustPanic.length() > 0) {
+            String content = readFileText(rustPanic, 65536);
+            rustPanic.delete();
+            if (!content.trim().isEmpty()) {
+                recordCrash(activity, "RUST_PANIC", content);
+            }
+        }
+
+        // 2. Collect Android 11+ native crashes / force-closes / ANRs / OOMs
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                android.app.ActivityManager am = (android.app.ActivityManager) activity.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    android.content.SharedPreferences sp = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
+                    long lastRecorded = sp.getLong(KEY_LAST_EXIT_TS, 0L);
+                    long maxSeen = lastRecorded;
+                    java.util.List<android.app.ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(activity.getPackageName(), 0, 5);
+                    if (reasons != null) {
+                        for (android.app.ApplicationExitInfo info : reasons) {
+                            long ts = info.getTimestamp();
+                            if (ts <= lastRecorded) continue;
+                            if (ts > maxSeen) maxSeen = ts;
+                            if (wasCleanRestart) continue;
+                            int r = info.getReason();
+                            boolean isCrash = r == android.app.ApplicationExitInfo.REASON_CRASH
+                                    || r == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                                    || r == android.app.ApplicationExitInfo.REASON_ANR
+                                    || r == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
+                                    || r == android.app.ApplicationExitInfo.REASON_SIGNALED;
+                            if (!isCrash) continue;
+
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("Exit Reason: ").append(exitReasonName(r)).append(" (code ").append(r).append(")\n");
+                            sb.append("Status/Signal: ").append(info.getStatus()).append("\n");
+                            sb.append("Importance: ").append(info.getImportance()).append("\n");
+                            sb.append("Description: ").append(String.valueOf(info.getDescription())).append("\n");
+                            sb.append("Process: ").append(String.valueOf(info.getProcessName())).append("\n");
+                            sb.append("Exit Time: ").append(formatTime(ts)).append("\n");
+                            try {
+                                java.io.InputStream trace = info.getTraceInputStream();
+                                if (trace != null) {
+                                    sb.append("\n--- Native / System Trace ---\n");
+                                    sb.append(readStreamText(trace, 24576));
+                                    trace.close();
+                                }
+                            } catch (Throwable ignored) {}
+                            recordCrash(activity, exitReasonName(r), sb.toString());
+                        }
+                    }
+                    if (maxSeen > lastRecorded) {
+                        sp.edit().putLong(KEY_LAST_EXIT_TS, maxSeen).apply();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String exitReasonName(int reason) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            if (reason == android.app.ApplicationExitInfo.REASON_CRASH) return "APP_CRASH";
+            if (reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) return "NATIVE_CRASH";
+            if (reason == android.app.ApplicationExitInfo.REASON_ANR) return "ANR_FREEZE";
+            if (reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY) return "LOW_MEMORY_KILL";
+            if (reason == android.app.ApplicationExitInfo.REASON_SIGNALED) return "NATIVE_SIGNAL_KILL";
+        }
+        return "FORCE_CLOSE_" + reason;
+    }
+
+    static void recordCrash(android.content.Context ctx, String kind, String details) {
+        try {
+            java.io.File dir = getCrashDir(ctx);
+            if (!dir.exists()) dir.mkdirs();
+
+            String now = formatTime(System.currentTimeMillis());
+            StringBuilder report = new StringBuilder();
+            report.append("========================================\n");
+            report.append("EffectCraft Crash Report (Mod: DJYTOFC)\n");
+            report.append("========================================\n");
+            report.append("Type: ").append(kind).append("\n");
+            report.append("Time: ").append(now).append("\n");
+            report.append("Device: ").append(android.os.Build.MANUFACTURER).append(" ").append(android.os.Build.MODEL).append("\n");
+            report.append("Android: ").append(android.os.Build.VERSION.RELEASE).append(" (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
+            report.append("ABI: ").append(android.os.Build.SUPPORTED_ABIS != null && android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "unknown").append("\n");
+            try {
+                android.app.ActivityManager am = (android.app.ActivityManager) ctx.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    report.append("RAM: avail ").append(mi.availMem / (1024 * 1024)).append(" MB / total ").append(mi.totalMem / (1024 * 1024)).append(" MB\n");
+                }
+            } catch (Throwable ignored) {}
+            report.append("----------------------------------------\n");
+            report.append(details).append("\n");
+
+            String logcatTail = captureAppLogcat(80);
+            if (!logcatTail.isEmpty()) {
+                report.append("\n--- Recent App Logcat ---\n").append(logcatTail).append("\n");
+            }
+
+            String text = report.toString();
+            String fname = "crash_" + System.currentTimeMillis() + ".txt";
+            writeFileText(new java.io.File(dir, fname), text);
+            writeFileText(new java.io.File(dir, "last_crash.txt"), text);
+
+            java.io.File[] files = listCrashFiles(dir);
+            for (int i = 12; i < files.length; i++) {
+                files[i].delete();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static java.io.File[] listCrashFiles(java.io.File dir) {
+        java.io.File[] files = dir.listFiles(new java.io.FilenameFilter() {
+            @Override
+            public boolean accept(java.io.File d, String name) {
+                return name.startsWith("crash_") && name.endsWith(".txt");
+            }
+        });
+        if (files == null) return new java.io.File[0];
+        java.util.Arrays.sort(files, new java.util.Comparator<java.io.File>() {
+            @Override
+            public int compare(java.io.File a, java.io.File b) {
+                return Long.compare(b.lastModified(), a.lastModified());
+            }
+        });
+        return files;
+    }
+
+    private static String captureAppLogcat(int maxLines) {
+        try {
+            Process proc = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-t", String.valueOf(maxLines), "*:W"});
+            String out = readStreamText(proc.getInputStream(), 16384);
+            proc.destroy();
+            return out.trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    static void showCrashDialog(final android.app.Activity activity) {
+        final java.io.File dir = getCrashDir(activity);
+        if (!dir.exists()) dir.mkdirs();
+        final java.io.File[] files = listCrashFiles(dir);
+        final int[] idx = new int[]{0};
+
+        android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFF121212);
+        int pad = dp(activity, 14);
+        box.setPadding(pad, pad, pad, pad);
+
+        android.widget.TextView title = new android.widget.TextView(activity);
+        title.setText("Crash Report Viewer");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        final android.widget.TextView sub = new android.widget.TextView(activity);
+        sub.setTextColor(0xFFAAAAAA);
+        sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+        sub.setPadding(0, dp(activity, 2), 0, dp(activity, 8));
+        box.addView(sub);
+
+        final android.widget.TextView logView = new android.widget.TextView(activity);
+        logView.setTextColor(0xFFE5E5E5);
+        logView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+        logView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        logView.setTextIsSelectable(true);
+        logView.setPadding(dp(activity, 10), dp(activity, 10), dp(activity, 10), dp(activity, 10));
+
+        android.widget.ScrollView scroller = new android.widget.ScrollView(activity);
+        scroller.setBackground(roundRect(0xFF1A1A1A, 0xFF333333, dp(activity, 6)));
+        scroller.addView(logView);
+        android.widget.LinearLayout.LayoutParams scLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 260));
+        box.addView(scroller, scLp);
+
+        final Runnable refresh = new Runnable() {
+            @Override
+            public void run() {
+                if (files.length == 0) {
+                    sub.setText("No recorded crashes yet. Tap 'Live Log' to grab current app logs.");
+                    logView.setText("No crash reports saved.\n\nJava crashes, Rust panics, and native Android force-closes are recorded automatically here.");
+                } else {
+                    if (idx[0] < 0) idx[0] = 0;
+                    if (idx[0] >= files.length) idx[0] = files.length - 1;
+                    sub.setText("Report " + (idx[0] + 1) + " of " + files.length + "  (" + files[idx[0]].getName() + ")");
+                    logView.setText(readFileText(files[idx[0]], 65536));
+                }
+            }
+        };
+        refresh.run();
+
+        android.widget.LinearLayout navRow = new android.widget.LinearLayout(activity);
+        navRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        navRow.setPadding(0, dp(activity, 8), 0, dp(activity, 4));
+
+        if (files.length > 1) {
+            navRow.addView(makeActionBtn(activity, "Prev", 0xFF242424, new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { if (idx[0] > 0) { idx[0]--; refresh.run(); } }
+            }));
+            navRow.addView(makeActionBtn(activity, "Next", 0xFF242424, new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { if (idx[0] + 1 < files.length) { idx[0]++; refresh.run(); } }
+            }));
+        }
+        navRow.addView(makeActionBtn(activity, "Live Log", 0xFF242424, new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                String live = "EffectCraft Live Diagnostic Log (Mod: DJYTOFC)\nDevice: "
+                        + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                        + " | Android " + android.os.Build.VERSION.RELEASE + "\n\n"
+                        + captureAppLogcat(140);
+                sub.setText("Live Logcat Snapshot");
+                logView.setText(live);
+            }
+        }));
+        box.addView(navRow);
+
+        android.widget.LinearLayout actRow = new android.widget.LinearLayout(activity);
+        actRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        actRow.setPadding(0, dp(activity, 4), 0, 0);
+
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(
+                activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(box)
+                .create();
+
+        actRow.addView(makeActionBtn(activity, "Copy", 0xFFFFFFFF, 0xFF111111, new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                String txt = logView.getText().toString();
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("EffectCraft Crash Log", txt));
+                    android.widget.Toast.makeText(activity, "Crash log copied", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            }
+        }));
+
+        actRow.addView(makeActionBtn(activity, "Send to Admin", 0xFF2C2C2C, 0xFFFFFFFF, new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                String txt = logView.getText().toString();
+                android.content.Intent share = new android.content.Intent(android.content.Intent.ACTION_SEND);
+                share.setType("text/plain");
+                share.putExtra(android.content.Intent.EXTRA_SUBJECT, "EffectCraft Crash Report");
+                share.putExtra(android.content.Intent.EXTRA_TEXT, txt);
+                activity.startActivity(android.content.Intent.createChooser(share, "Send Crash Report to Admin"));
+            }
+        }));
+
+        actRow.addView(makeActionBtn(activity, "Clear", 0xFF242424, 0xFFFF7777, new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                for (java.io.File f : listCrashFiles(dir)) f.delete();
+                new java.io.File(dir, "last_crash.txt").delete();
+                sub.setText("Crash logs cleared");
+                logView.setText("All saved crash reports deleted.");
+            }
+        }));
+
+        actRow.addView(makeActionBtn(activity, "Close", 0xFF1F1F1F, 0xFFCCCCCC, new android.view.View.OnClickListener() {
+            @Override public void onClick(android.view.View v) { dialog.dismiss(); }
+        }));
+
+        box.addView(actRow);
+        dialog.show();
+    }
+
+    static void showDpiModal(final android.app.Activity activity, final OverlayController controller) {
+        final android.content.SharedPreferences sp = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
+        final int[] scaleVal = new int[]{sp.getInt(KEY_UI_SCALE, 75)};
+        final int[] speedPct = new int[]{sp.getInt(KEY_MOUSE_SPEED, 140)};
+        final int[] kbAlpha = new int[]{sp.getInt(KEY_KB_OPACITY, 88)};
+
+        android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFF121212);
+        int pad = dp(activity, 14);
+        box.setPadding(pad, pad, pad, pad);
+
+        android.widget.TextView title = new android.widget.TextView(activity);
+        title.setText("Display DPI & Controls");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        final android.widget.TextView scaleLbl = makeLabel(activity, "UI Scale / DPI: " + scaleVal[0] + "%");
+        box.addView(scaleLbl);
+        final android.widget.SeekBar scaleBar = new android.widget.SeekBar(activity);
+        scaleBar.setMax(100);
+        scaleBar.setProgress(Math.max(0, Math.min(100, scaleVal[0] - 50)));
+        scaleBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean u) {
+                scaleVal[0] = 50 + (p / 5) * 5;
+                scaleLbl.setText("UI Scale / DPI: " + scaleVal[0] + "%");
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+        box.addView(scaleBar);
+
+        android.widget.LinearLayout presets = new android.widget.LinearLayout(activity);
+        presets.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        for (final int pv : new int[]{55, 75, 90, 110}) {
+            presets.addView(makeActionBtn(activity, pv + "%", 0xFF222222, new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) {
+                    scaleVal[0] = pv;
+                    scaleBar.setProgress(pv - 50);
+                    scaleLbl.setText("UI Scale / DPI: " + pv + "%");
+                }
+            }));
+        }
+        box.addView(presets);
+
+        final android.widget.TextView speedLbl = makeLabel(activity, "Mouse Sensitivity: " + String.format(java.util.Locale.US, "%.1fx", speedPct[0] / 100f));
+        box.addView(speedLbl);
+        android.widget.SeekBar speedBar = new android.widget.SeekBar(activity);
+        speedBar.setMax(250);
+        speedBar.setProgress(Math.max(0, Math.min(250, speedPct[0] - 50)));
+        speedBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean u) {
+                speedPct[0] = 50 + p;
+                speedLbl.setText("Mouse Sensitivity: " + String.format(java.util.Locale.US, "%.1fx", speedPct[0] / 100f));
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+        box.addView(speedBar);
+
+        final android.widget.TextView opLbl = makeLabel(activity, "Keyboard Opacity: " + kbAlpha[0] + "%");
+        box.addView(opLbl);
+        android.widget.SeekBar opBar = new android.widget.SeekBar(activity);
+        opBar.setMax(70);
+        opBar.setProgress(Math.max(0, Math.min(70, kbAlpha[0] - 30)));
+        opBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean u) {
+                kbAlpha[0] = 30 + p;
+                opLbl.setText("Keyboard Opacity: " + kbAlpha[0] + "%");
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+        box.addView(opBar);
+
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(
+                activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(box)
+                .create();
+
+        android.widget.LinearLayout actions = new android.widget.LinearLayout(activity);
+        actions.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(activity, 10), 0, 0);
+
+        actions.addView(makeActionBtn(activity, "Apply & Restart", 0xFFFFFFFF, 0xFF111111, new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                int oldScale = sp.getInt(KEY_UI_SCALE, 75);
+                sp.edit()
+                        .putInt(KEY_UI_SCALE, scaleVal[0])
+                        .putInt(KEY_MOUSE_SPEED, speedPct[0])
+                        .putInt(KEY_KB_OPACITY, kbAlpha[0])
+                        .apply();
+                controller.reloadPrefs();
+                dialog.dismiss();
+                if (scaleVal[0] != oldScale) {
+                    try {
+                        writeFileText(new java.io.File(getCrashDir(activity), "clean_restart.flag"), "1");
+                    } catch (Throwable ignored) {}
+                    android.content.Intent intent = activity.getPackageManager().getLaunchIntentForPackage(activity.getPackageName());
+                    if (intent != null) {
+                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                        activity.startActivity(intent);
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    }
+                } else {
+                    android.widget.Toast.makeText(activity, "Controls updated", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            }
+        }));
+
+        actions.addView(makeActionBtn(activity, "Crash Logs", 0xFF242424, 0xFFE5E5E5, new android.view.View.OnClickListener() {
+            @Override public void onClick(android.view.View v) { dialog.dismiss(); showCrashDialog(activity); }
+        }));
+
+        actions.addView(makeActionBtn(activity, "Close", 0xFF1F1F1F, 0xFFAAAAAA, new android.view.View.OnClickListener() {
+            @Override public void onClick(android.view.View v) { dialog.dismiss(); }
+        }));
+
+        box.addView(actions);
+        dialog.show();
+    }
+
+    static final class OverlayController {
+        private final android.app.Activity activity;
+        private android.widget.FrameLayout root;
+        private android.view.View trackpadView;
+        private CursorView cursorView;
+        private android.widget.LinearLayout toolbar;
+        private android.widget.LinearLayout mouseDock;
+        private android.widget.LinearLayout keyboardPanel;
+
+        private android.widget.TextView btnKb;
+        private android.widget.TextView btnMouse;
+        private android.widget.TextView btnHold;
+        private android.widget.TextView btnCtrl;
+        private android.widget.TextView btnShift;
+        private android.widget.TextView btnAlt;
+
+        private boolean mouseEnabled = false;
+        private boolean kbEnabled = false;
+        private boolean holdDragging = false;
+        private boolean ctrlOn = false;
+        private boolean shiftOn = false;
+        private boolean altOn = false;
+        private boolean dispatchingSynthetic = false;
+
+        private float cursorX = 320f;
+        private float cursorY = 240f;
+        private float mouseSpeed = 1.4f;
+        private float kbOpacity = 0.88f;
+        private long holdDownTime = 0L;
+
+        private int mouseTapCount = 0;
+        private long lastMouseTapMs = 0L;
+        private boolean mouseStateBeforeBurst = false;
+
+        OverlayController(android.app.Activity activity) {
+            this.activity = activity;
+            reloadPrefs();
+        }
+
+        void reloadPrefs() {
+            android.content.SharedPreferences sp = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
+            mouseSpeed = sp.getInt(KEY_MOUSE_SPEED, 140) / 100f;
+            kbOpacity = sp.getInt(KEY_KB_OPACITY, 88) / 100f;
+            if (keyboardPanel != null) keyboardPanel.setAlpha(kbOpacity);
+        }
+
+        void attach() {
+            android.view.View content = activity.findViewById(android.R.id.content);
+            if (!(content instanceof android.widget.FrameLayout)) return;
+            root = (android.widget.FrameLayout) content;
+            if (root.findViewWithTag("ec_mobile_overlay_bar") != null) return;
+
+            android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+            cursorX = dm.widthPixels * 0.5f;
+            cursorY = dm.heightPixels * 0.5f;
+
+            trackpadView = new android.view.View(activity);
+            trackpadView.setVisibility(android.view.View.GONE);
+            trackpadView.setOnTouchListener(new TrackpadListener());
+            root.addView(trackpadView, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+            cursorView = new CursorView(activity);
+            cursorView.setVisibility(android.view.View.GONE);
+            root.addView(cursorView, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+            keyboardPanel = buildKeyboardPanel();
+            keyboardPanel.setVisibility(android.view.View.GONE);
+            keyboardPanel.setAlpha(kbOpacity);
+            android.widget.FrameLayout.LayoutParams kbLp = new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.BOTTOM);
+            root.addView(keyboardPanel, kbLp);
+
+            mouseDock = buildMouseDock();
+            mouseDock.setVisibility(android.view.View.GONE);
+            android.widget.FrameLayout.LayoutParams mdLp = new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
+            mdLp.rightMargin = dp(activity, 8);
+            root.addView(mouseDock, mdLp);
+
+            toolbar = buildToolbar();
+            toolbar.setTag("ec_mobile_overlay_bar");
+            android.widget.FrameLayout.LayoutParams barLp = new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP | android.view.Gravity.END);
+            barLp.topMargin = dp(activity, 34);
+            barLp.rightMargin = dp(activity, 8);
+            root.addView(toolbar, barLp);
+        }
+
+        private android.widget.LinearLayout buildToolbar() {
+            final android.widget.LinearLayout bar = new android.widget.LinearLayout(activity);
+            bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            bar.setBackground(roundRect(0xD8141414, 0x55FFFFFF, dp(activity, 14)));
+            bar.setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3));
+            bar.setElevation(dp(activity, 8));
+
+            android.widget.TextView drag = makePillBtn(activity, "⋮⋮", false);
+            drag.setOnTouchListener(new DragMoveListener(bar));
+            bar.addView(drag);
+
+            btnKb = makePillBtn(activity, "KB", false);
+            btnKb.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { setKeyboardEnabled(!kbEnabled); }
+            });
+            bar.addView(btnKb);
+
+            btnMouse = makePillBtn(activity, "Mouse", false);
+            btnMouse.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override
+                public void onClick(android.view.View v) {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (mouseTapCount == 0 || (now - lastMouseTapMs) > 650L) {
+                        mouseStateBeforeBurst = mouseEnabled;
+                        mouseTapCount = 1;
+                        lastMouseTapMs = now;
+                        setMouseEnabled(!mouseEnabled);
+                    } else {
+                        mouseTapCount++;
+                        lastMouseTapMs = now;
+                        if (mouseTapCount >= 3) {
+                            mouseTapCount = 0;
+                            setMouseEnabled(mouseStateBeforeBurst);
+                            showCrashDialog(activity);
+                        } else {
+                            setMouseEnabled(!mouseEnabled);
+                        }
+                    }
+                }
+            });
+            bar.addView(btnMouse);
+
+            android.widget.TextView btnDpi = makePillBtn(activity, "DPI", false);
+            btnDpi.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { showDpiModal(activity, OverlayController.this); }
+            });
+            bar.addView(btnDpi);
+
+            return bar;
+        }
+
+        private android.widget.LinearLayout buildMouseDock() {
+            android.widget.LinearLayout dock = new android.widget.LinearLayout(activity);
+            dock.setOrientation(android.widget.LinearLayout.VERTICAL);
+            dock.setBackground(roundRect(0xD8141414, 0x44FFFFFF, dp(activity, 10)));
+            dock.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
+            dock.setElevation(dp(activity, 8));
+
+            android.widget.TextView bLeft = makeDockBtn(activity, "L");
+            bLeft.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { clickAtCursor(false); }
+            });
+            dock.addView(bLeft);
+
+            android.widget.TextView bRight = makeDockBtn(activity, "R");
+            bRight.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { clickAtCursor(true); }
+            });
+            dock.addView(bRight);
+
+            btnHold = makeDockBtn(activity, "Hold");
+            btnHold.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { toggleHoldDrag(); }
+            });
+            dock.addView(btnHold);
+
+            android.widget.TextView bUp = makeDockBtn(activity, "↑");
+            bUp.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { scrollAtCursor(1.5f); }
+            });
+            dock.addView(bUp);
+
+            android.widget.TextView bDn = makeDockBtn(activity, "↓");
+            bDn.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { scrollAtCursor(-1.5f); }
+            });
+            dock.addView(bDn);
+
+            return dock;
+        }
+
+        private android.widget.LinearLayout buildKeyboardPanel() {
+            android.widget.LinearLayout panel = new android.widget.LinearLayout(activity);
+            panel.setOrientation(android.widget.LinearLayout.VERTICAL);
+            panel.setBackgroundColor(0xEE111111);
+            panel.setPadding(dp(activity, 6), dp(activity, 6), dp(activity, 6), dp(activity, 8));
+            panel.setElevation(dp(activity, 10));
+
+            android.widget.LinearLayout r1 = makeKeyRow(activity);
+            btnCtrl = makeKeyBtn(activity, "Ctrl", false);
+            btnCtrl.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { ctrlOn = !ctrlOn; updateModVisuals(); }
+            });
+            r1.addView(btnCtrl);
+
+            btnShift = makeKeyBtn(activity, "Shift", false);
+            btnShift.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { shiftOn = !shiftOn; updateModVisuals(); }
+            });
+            r1.addView(btnShift);
+
+            btnAlt = makeKeyBtn(activity, "Alt", false);
+            btnAlt.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { altOn = !altOn; updateModVisuals(); }
+            });
+            r1.addView(btnAlt);
+
+            addKey(r1, "Esc", android.view.KeyEvent.KEYCODE_ESCAPE, 0);
+            addKey(r1, "Tab", android.view.KeyEvent.KEYCODE_TAB, 0);
+            addKey(r1, "Undo", android.view.KeyEvent.KEYCODE_Z, android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON);
+            addKey(r1, "Redo", android.view.KeyEvent.KEYCODE_Z, android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON | android.view.KeyEvent.META_SHIFT_ON | android.view.KeyEvent.META_SHIFT_LEFT_ON);
+            addKey(r1, "Del", android.view.KeyEvent.KEYCODE_FORWARD_DEL, 0);
+            addKey(r1, "Bksp", android.view.KeyEvent.KEYCODE_DEL, 0);
+
+            android.widget.TextView sysKb = makeKeyBtn(activity, "SysKB", false);
+            sysKb.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) {
+                    android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.toggleSoftInput(android.view.inputmethod.InputMethodManager.SHOW_FORCED, 0);
+                }
+            });
+            r1.addView(sysKb);
+
+            android.widget.TextView hideBtn = makeKeyBtn(activity, "✕", false);
+            hideBtn.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { setKeyboardEnabled(false); }
+            });
+            r1.addView(hideBtn);
+            panel.addView(wrapHScroll(activity, r1));
+
+            android.widget.LinearLayout r2 = makeKeyRow(activity);
+            addKey(r2, "P", android.view.KeyEvent.KEYCODE_P, 0);
+            addKey(r2, "S", android.view.KeyEvent.KEYCODE_S, 0);
+            addKey(r2, "R", android.view.KeyEvent.KEYCODE_R, 0);
+            addKey(r2, "T", android.view.KeyEvent.KEYCODE_T, 0);
+            addKey(r2, "A", android.view.KeyEvent.KEYCODE_A, 0);
+            addKey(r2, "U", android.view.KeyEvent.KEYCODE_U, 0);
+            addKey(r2, "M", android.view.KeyEvent.KEYCODE_M, 0);
+            addKey(r2, "E", android.view.KeyEvent.KEYCODE_E, 0);
+            addKey(r2, "B", android.view.KeyEvent.KEYCODE_B, 0);
+            addKey(r2, "N", android.view.KeyEvent.KEYCODE_N, 0);
+            addKey(r2, "[", android.view.KeyEvent.KEYCODE_LEFT_BRACKET, 0);
+            addKey(r2, "]", android.view.KeyEvent.KEYCODE_RIGHT_BRACKET, 0);
+            addKey(r2, "Split", android.view.KeyEvent.KEYCODE_D, android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON | android.view.KeyEvent.META_SHIFT_ON | android.view.KeyEvent.META_SHIFT_LEFT_ON);
+            panel.addView(wrapHScroll(activity, r2));
+
+            android.widget.LinearLayout r3 = makeKeyRow(activity);
+            addKey(r3, "Copy", android.view.KeyEvent.KEYCODE_C, android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON);
+            addKey(r3, "Paste", android.view.KeyEvent.KEYCODE_V, android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON);
+            addKey(r3, "   Space (Play)   ", android.view.KeyEvent.KEYCODE_SPACE, 0);
+            addKey(r3, "Home", android.view.KeyEvent.KEYCODE_MOVE_HOME, 0);
+            addKey(r3, "End", android.view.KeyEvent.KEYCODE_MOVE_END, 0);
+            addKey(r3, "←", android.view.KeyEvent.KEYCODE_DPAD_LEFT, 0);
+            addKey(r3, "↑", android.view.KeyEvent.KEYCODE_DPAD_UP, 0);
+            addKey(r3, "↓", android.view.KeyEvent.KEYCODE_DPAD_DOWN, 0);
+            addKey(r3, "→", android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 0);
+            addKey(r3, "Enter", android.view.KeyEvent.KEYCODE_ENTER, 0);
+            panel.addView(wrapHScroll(activity, r3));
+
+            return panel;
+        }
+
+        private void addKey(android.widget.LinearLayout row, String label, final int keyCode, final int forcedMeta) {
+            android.widget.TextView b = makeKeyBtn(activity, label, false);
+            b.setOnClickListener(new android.view.View.OnClickListener() {
+                @Override public void onClick(android.view.View v) { sendKey(keyCode, forcedMeta); }
+            });
+            row.addView(b);
+        }
+
+        private void sendKey(int keyCode, int forcedMeta) {
+            int meta = forcedMeta;
+            if (ctrlOn) meta |= android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_CTRL_LEFT_ON;
+            if (shiftOn) meta |= android.view.KeyEvent.META_SHIFT_ON | android.view.KeyEvent.META_SHIFT_LEFT_ON;
+            if (altOn) meta |= android.view.KeyEvent.META_ALT_ON | android.view.KeyEvent.META_ALT_LEFT_ON;
+
+            long now = android.os.SystemClock.uptimeMillis();
+            activity.dispatchKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0, meta));
+            activity.dispatchKeyEvent(new android.view.KeyEvent(now, now + 15, android.view.KeyEvent.ACTION_UP, keyCode, 0, meta));
+
+            if (forcedMeta == 0 && (ctrlOn || shiftOn || altOn)) {
+                ctrlOn = false;
+                shiftOn = false;
+                altOn = false;
+                updateModVisuals();
+            }
+        }
+
+        private void updateModVisuals() {
+            styleKey(btnCtrl, ctrlOn);
+            styleKey(btnShift, shiftOn);
+            styleKey(btnAlt, altOn);
+        }
+
+        void setKeyboardEnabled(boolean on) {
+            kbEnabled = on;
+            keyboardPanel.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+            stylePill(btnKb, on);
+        }
+
+        void setMouseEnabled(boolean on) {
+            if (!on && holdDragging) toggleHoldDrag();
+            mouseEnabled = on;
+            trackpadView.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+            cursorView.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+            mouseDock.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+            stylePill(btnMouse, on);
+            if (on) cursorView.setPos(cursorX, cursorY);
+        }
+
+        private void toggleHoldDrag() {
+            holdDragging = !holdDragging;
+            styleDock(btnHold, holdDragging);
+            long now = android.os.SystemClock.uptimeMillis();
+            if (holdDragging) {
+                holdDownTime = now;
+                dispatchTouch(holdDownTime, now, android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.BUTTON_PRIMARY);
+            } else {
+                dispatchTouch(holdDownTime, now, android.view.MotionEvent.ACTION_UP, 0);
+            }
+        }
+
+        private void clickAtCursor(boolean rightClick) {
+            if (holdDragging) toggleHoldDrag();
+            long now = android.os.SystemClock.uptimeMillis();
+            int btn = rightClick ? android.view.MotionEvent.BUTTON_SECONDARY : android.view.MotionEvent.BUTTON_PRIMARY;
+            dispatchTouch(now, now, android.view.MotionEvent.ACTION_DOWN, btn);
+            dispatchTouch(now, now + 20, android.view.MotionEvent.ACTION_UP, 0);
+        }
+
+        private void hoverAtCursor() {
+            long now = android.os.SystemClock.uptimeMillis();
+            dispatchGeneric(now, android.view.MotionEvent.ACTION_HOVER_MOVE, 0f);
+        }
+
+        private void scrollAtCursor(float delta) {
+            long now = android.os.SystemClock.uptimeMillis();
+            dispatchGeneric(now, android.view.MotionEvent.ACTION_SCROLL, delta);
+        }
+
+        private void dispatchTouch(long downTime, long eventTime, int action, int buttonState) {
+            if (root == null) return;
+            int[] loc = new int[2];
+            root.getLocationInWindow(loc);
+            float wx = cursorX + loc[0];
+            float wy = cursorY + loc[1];
+
+            android.view.MotionEvent.PointerProperties[] props = new android.view.MotionEvent.PointerProperties[1];
+            props[0] = new android.view.MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = buttonState == android.view.MotionEvent.BUTTON_SECONDARY
+                    ? android.view.MotionEvent.TOOL_TYPE_MOUSE
+                    : android.view.MotionEvent.TOOL_TYPE_FINGER;
+
+            android.view.MotionEvent.PointerCoords[] coords = new android.view.MotionEvent.PointerCoords[1];
+            coords[0] = new android.view.MotionEvent.PointerCoords();
+            coords[0].x = wx;
+            coords[0].y = wy;
+            coords[0].pressure = 1f;
+            coords[0].size = 1f;
+
+            int source = buttonState == android.view.MotionEvent.BUTTON_SECONDARY
+                    ? android.view.InputDevice.SOURCE_MOUSE
+                    : android.view.InputDevice.SOURCE_TOUCHSCREEN;
+
+            android.view.MotionEvent ev = android.view.MotionEvent.obtain(
+                    downTime, eventTime, action, 1, props, coords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+            dispatchingSynthetic = true;
+            try {
+                activity.dispatchTouchEvent(ev);
+            } finally {
+                dispatchingSynthetic = false;
+                ev.recycle();
+            }
+        }
+
+        private void dispatchGeneric(long now, int action, float vscroll) {
+            if (root == null) return;
+            int[] loc = new int[2];
+            root.getLocationInWindow(loc);
+            float wx = cursorX + loc[0];
+            float wy = cursorY + loc[1];
+
+            android.view.MotionEvent.PointerProperties[] props = new android.view.MotionEvent.PointerProperties[1];
+            props[0] = new android.view.MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE;
+
+            android.view.MotionEvent.PointerCoords[] coords = new android.view.MotionEvent.PointerCoords[1];
+            coords[0] = new android.view.MotionEvent.PointerCoords();
+            coords[0].x = wx;
+            coords[0].y = wy;
+            coords[0].pressure = 0f;
+            coords[0].size = 0f;
+            if (vscroll != 0f) {
+                coords[0].setAxisValue(android.view.MotionEvent.AXIS_VSCROLL, vscroll);
+            }
+
+            android.view.MotionEvent ev = android.view.MotionEvent.obtain(
+                    now, now, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0);
+            dispatchingSynthetic = true;
+            try {
+                activity.dispatchGenericMotionEvent(ev);
+            } finally {
+                dispatchingSynthetic = false;
+                ev.recycle();
+            }
+        }
+
+        private final class TrackpadListener implements android.view.View.OnTouchListener {
+            private float lastX, lastY;
+            private long downMs;
+            private int maxPointers;
+            private float movedDist;
+
+            @Override
+            public boolean onTouch(android.view.View v, android.view.MotionEvent ev) {
+                if (dispatchingSynthetic || !mouseEnabled) return false;
+                int act = ev.getActionMasked();
+                int count = ev.getPointerCount();
+                if (count > maxPointers) maxPointers = count;
+
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    lastX = ev.getX();
+                    lastY = ev.getY();
+                    downMs = ev.getEventTime();
+                    maxPointers = 1;
+                    movedDist = 0f;
+                    return true;
+                } else if (act == android.view.MotionEvent.ACTION_MOVE) {
+                    float cx = ev.getX();
+                    float cy = ev.getY();
+                    float dx = cx - lastX;
+                    float dy = cy - lastY;
+                    lastX = cx;
+                    lastY = cy;
+                    movedDist += Math.hypot(dx, dy);
+
+                    if (count >= 2) {
+                        if (Math.abs(dy) > 2f) {
+                            scrollAtCursor(dy / dp(activity, 24));
+                        }
+                    } else {
+                        int maxW = Math.max(1, root.getWidth());
+                        int maxH = Math.max(1, root.getHeight());
+                        cursorX = Math.max(0f, Math.min(maxW - 1f, cursorX + dx * mouseSpeed));
+                        cursorY = Math.max(0f, Math.min(maxH - 1f, cursorY + dy * mouseSpeed));
+                        cursorView.setPos(cursorX, cursorY);
+                        if (holdDragging) {
+                            dispatchTouch(holdDownTime, ev.getEventTime(), android.view.MotionEvent.ACTION_MOVE, android.view.MotionEvent.BUTTON_PRIMARY);
+                        } else {
+                            hoverAtCursor();
+                        }
+                    }
+                    return true;
+                } else if (act == android.view.MotionEvent.ACTION_UP || act == android.view.MotionEvent.ACTION_CANCEL) {
+                    long dur = ev.getEventTime() - downMs;
+                    if (dur < 280L && movedDist < dp(activity, 12)) {
+                        if (maxPointers >= 2) {
+                            clickAtCursor(true);
+                        } else {
+                            clickAtCursor(false);
+                        }
+                    }
+                    return true;
+                }
+                return true;
+            }
+        }
+
+        private final class DragMoveListener implements android.view.View.OnTouchListener {
+            private final android.view.View target;
+            private float dX, dY;
+            DragMoveListener(android.view.View target) { this.target = target; }
+            @Override
+            public boolean onTouch(android.view.View v, android.view.MotionEvent e) {
+                if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                    dX = target.getX() - e.getRawX();
+                    dY = target.getY() - e.getRawY();
+                    return true;
+                } else if (e.getActionMasked() == android.view.MotionEvent.ACTION_MOVE) {
+                    target.setX(Math.max(0f, Math.min(root.getWidth() - target.getWidth(), e.getRawX() + dX)));
+                    target.setY(Math.max(0f, Math.min(root.getHeight() - target.getHeight(), e.getRawY() + dY)));
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+
+    static final class CursorView extends android.view.View {
+        private float x = 100f, y = 100f;
+        private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint stroke = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path arrow = new android.graphics.Path();
+        private final float scale;
+
+        CursorView(android.content.Context ctx) {
+            super(ctx);
+            scale = ctx.getResources().getDisplayMetrics().density;
+            fill.setColor(0xFFFFFFFF);
+            fill.setStyle(android.graphics.Paint.Style.FILL);
+            stroke.setColor(0xFF000000);
+            stroke.setStyle(android.graphics.Paint.Style.STROKE);
+            stroke.setStrokeWidth(1.6f * scale);
+        }
+
+        void setPos(float nx, float ny) {
+            x = nx;
+            y = ny;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas c) {
+            arrow.reset();
+            arrow.moveTo(x, y);
+            arrow.lineTo(x, y + 18f * scale);
+            arrow.lineTo(x + 4.8f * scale, y + 13.5f * scale);
+            arrow.lineTo(x + 8.5f * scale, y + 20f * scale);
+            arrow.lineTo(x + 11f * scale, y + 18.5f * scale);
+            arrow.lineTo(x + 7.5f * scale, y + 12.2f * scale);
+            arrow.lineTo(x + 13.5f * scale, y + 12.2f * scale);
+            arrow.close();
+            c.drawPath(arrow, fill);
+            c.drawPath(arrow, stroke);
+        }
+    }
+
+    private static int dp(android.content.Context c, int v) {
+        return Math.round(v * c.getResources().getDisplayMetrics().density);
+    }
+
+    private static android.graphics.drawable.GradientDrawable roundRect(int fill, int stroke, int rad) {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(rad);
+        if (stroke != 0) d.setStroke(1, stroke);
+        return d;
+    }
+
+    private static android.widget.TextView makeLabel(android.content.Context c, String text) {
+        android.widget.TextView tv = new android.widget.TextView(c);
+        tv.setText(text);
+        tv.setTextColor(0xFFCCCCCC);
+        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setPadding(0, dp(c, 8), 0, dp(c, 2));
+        return tv;
+    }
+
+    private static android.widget.TextView makePillBtn(android.content.Context c, String text, boolean active) {
+        android.widget.TextView b = new android.widget.TextView(c);
+        b.setText(text);
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(c, 8), dp(c, 5), dp(c, 8), dp(c, 5));
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(c, 2), 0, dp(c, 2), 0);
+        b.setLayoutParams(lp);
+        stylePill(b, active);
+        return b;
+    }
+
+    private static void stylePill(android.widget.TextView b, boolean active) {
+        b.setTextColor(active ? 0xFF111111 : 0xFFEAEAEA);
+        b.setBackground(roundRect(active ? 0xFFFFFFFF : 0xFF222222, 0x33FFFFFF, dp(b.getContext(), 10)));
+    }
+
+    private static android.widget.TextView makeDockBtn(android.content.Context c, String text) {
+        android.widget.TextView b = new android.widget.TextView(c);
+        b.setText(text);
+        b.setGravity(android.view.Gravity.CENTER);
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(dp(c, 42), dp(c, 34));
+        lp.setMargins(0, dp(c, 2), 0, dp(c, 2));
+        b.setLayoutParams(lp);
+        styleDock(b, false);
+        return b;
+    }
+
+    private static void styleDock(android.widget.TextView b, boolean active) {
+        b.setTextColor(active ? 0xFF111111 : 0xFFEAEAEA);
+        b.setBackground(roundRect(active ? 0xFFFFFFFF : 0xFF222222, 0x44FFFFFF, dp(b.getContext(), 7)));
+    }
+
+    private static android.widget.LinearLayout makeKeyRow(android.content.Context c) {
+        android.widget.LinearLayout r = new android.widget.LinearLayout(c);
+        r.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        r.setPadding(0, dp(c, 2), 0, dp(c, 2));
+        return r;
+    }
+
+    private static android.widget.HorizontalScrollView wrapHScroll(android.content.Context c, android.view.View child) {
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(c);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.addView(child);
+        return hsv;
+    }
+
+    private static android.widget.TextView makeKeyBtn(android.content.Context c, String text, boolean active) {
+        android.widget.TextView b = new android.widget.TextView(c);
+        b.setText(text);
+        b.setGravity(android.view.Gravity.CENTER);
+        b.setMinWidth(dp(c, 38));
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(c, 8), dp(c, 7), dp(c, 8), dp(c, 7));
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(c, 2), 0, dp(c, 2), 0);
+        b.setLayoutParams(lp);
+        styleKey(b, active);
+        return b;
+    }
+
+    private static void styleKey(android.widget.TextView b, boolean active) {
+        b.setTextColor(active ? 0xFF111111 : 0xFFEAEAEA);
+        b.setBackground(roundRect(active ? 0xFFFFFFFF : 0xFF242424, 0x33FFFFFF, dp(b.getContext(), 6)));
+    }
+
+    private static android.widget.TextView makeActionBtn(android.content.Context c, String text, int bg, android.view.View.OnClickListener l) {
+        return makeActionBtn(c, text, bg, 0xFFFFFFFF, l);
+    }
+
+    private static android.widget.TextView makeActionBtn(android.content.Context c, String text, int bg, int fg, android.view.View.OnClickListener l) {
+        android.widget.TextView b = new android.widget.TextView(c);
+        b.setText(text);
+        b.setTextColor(fg);
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(c, 10), dp(c, 7), dp(c, 10), dp(c, 7));
+        b.setBackground(roundRect(bg, 0x33FFFFFF, dp(c, 6)));
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, dp(c, 6), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private static String formatTime(long ms) {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(new java.util.Date(ms));
+    }
+
+    private static String stackTraceOf(Throwable t) {
+        java.io.StringWriter sw = new java.io.StringWriter();
+        t.printStackTrace(new java.io.PrintWriter(sw));
+        return sw.toString();
+    }
+
+    private static void writeFileText(java.io.File f, String content) {
+        try {
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos.write(content.getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable ignored) {}
+    }
+
+    private static String readFileText(java.io.File f, int maxBytes) {
+        try {
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            String s = readStreamText(fis, maxBytes);
+            fis.close();
+            return s;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String readStreamText(java.io.InputStream is, int maxBytes) {
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                int take = Math.min(n, maxBytes - total);
+                if (take > 0) {
+                    bos.write(buf, 0, take);
+                    total += take;
+                }
+                if (total >= maxBytes) break;
+            }
+            return bos.toString("UTF-8");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+}
+// === EFFECTCRAFT_MOBILE_TOOLS_END ===

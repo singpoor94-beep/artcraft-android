@@ -135,7 +135,6 @@ def extract_effect_table(effect_map_rs: Path) -> str:
     text = effect_map_rs.read_text(encoding="utf-8")
     entries: dict[str, tuple[str, list[tuple[int, str, str]]]] = {}
 
-    # 1. fx("ADBE ...", "ec....", &[...])
     pos = 0
     while True:
         m = re.search(r"\bfx\s*\(", text[pos:])
@@ -153,7 +152,6 @@ def extract_effect_table(effect_map_rs: Path) -> str:
             if m1 and m2:
                 entries[m1.group(1)] = (m2.group(1), _extract_params(args[2]))
 
-    # 2. EffectMap { match_name: "...", effect: "...", params: &[...], ... }
     pos = 0
     while True:
         m = re.search(r"\bEffectMap\s*\{", text[pos:])
@@ -177,7 +175,6 @@ def extract_effect_table(effect_map_rs: Path) -> str:
                     params = _extract_params(body[b_open + 1 : b_close])
             entries[mm.group(1)] = (ef.group(1), params)
 
-    # Always include ADBE Vibrance -> ec.color.vibrance
     entries.setdefault(
         "ADBE Vibrance",
         (
@@ -200,6 +197,39 @@ def extract_effect_table(effect_map_rs: Path) -> str:
         )
     lines.append("];")
     return "\n".join(lines)
+
+
+def detect_set_expr_fn(src: Path) -> str:
+    props_rs = src / "crates/aep/src/import/props.rs"
+    if props_rs.is_file():
+        t = props_rs.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"prop\.expr\s*=\s*Some\(([^;]+)\)\s*;", t)
+        if m:
+            rhs = m.group(1).strip()
+            if "Expression" in rhs or "Expr" in rhs:
+                ctor = re.search(r"([A-Za-z0-9_:]+::new)\s*\(", rhs)
+                if ctor:
+                    return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{ctor.group(1)}(src)); }}"
+                if "{" in rhs:
+                    body = re.sub(r"\b(src|text|expr|s|code)\b", "src", rhs, count=1)
+                    return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{body}); }}"
+    return "fn set_prop_expr(prop: &mut EcProp, src: String) { prop.expr = Some(src); }"
+
+
+def detect_tick_to_secs_fn(src: Path) -> str:
+    time_dir = src / "crates/time/src"
+    if time_dir.is_dir():
+        joined = "\n".join(
+            p.read_text(encoding="utf-8", errors="ignore")
+            for p in sorted(time_dir.rglob("*.rs"))
+        )
+        for meth in ("as_secs_f64", "to_seconds", "as_seconds", "seconds"):
+            if re.search(rf"pub\s+fn\s+{meth}\s*\(\s*&?self\s*\)\s*->\s*f64", joined):
+                return f"fn tick_to_secs(tk: effectcraft_time::Tick) -> f64 {{ tk.{meth}() }}"
+        for const_name in ("TICKS_PER_SECOND", "TICKS_PER_SEC", "TPS"):
+            if re.search(rf"pub\s+const\s+{const_name}\b", joined):
+                return f"fn tick_to_secs(tk: effectcraft_time::Tick) -> f64 {{ tk.0 as f64 / effectcraft_time::{const_name} as f64 }}"
+    return "fn tick_to_secs(tk: effectcraft_time::Tick) -> f64 { tk.0 as f64 / 600_000.0 }"
 
 
 FFX_RS_TEMPLATE = r'''//! After Effects animation preset (`.ffx`) importer.
@@ -246,6 +276,10 @@ struct FfxEffectSpec {
 }
 
 __FFX_EFFECTS_TABLE__
+
+__SET_EXPR_FN__
+
+__TICK_TO_SECS_FN__
 
 #[derive(Clone)]
 struct ParamDef {
@@ -401,6 +435,122 @@ fn apply_node_to_prop(
     import_expression(node, prop, col);
 }
 
+fn find_aep_prop<'f, 'a>(
+    grp: &AepPropGroup<'f, 'a>,
+    defs: &[ParamDef],
+    match_names: &[&str],
+    name_hints: &[&str],
+) -> Option<AepProp<'f, 'a>> {
+    for mn in match_names {
+        if let Some(PropNode::Property(node)) = grp.get(mn) {
+            return Some(node);
+        }
+    }
+    for hint in name_hints {
+        let h = hint.to_ascii_lowercase();
+        for d in defs {
+            if d.name.to_ascii_lowercase() == h {
+                if let Some(PropNode::Property(node)) = grp.get(&d.match_name) {
+                    return Some(node);
+                }
+            }
+        }
+    }
+    for hint in name_hints {
+        let h = hint.to_ascii_lowercase();
+        for d in defs {
+            if d.name.to_ascii_lowercase().contains(&h) {
+                if let Some(PropNode::Property(node)) = grp.get(&d.match_name) {
+                    return Some(node);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scalar_val(
+    grp: &AepPropGroup<'_, '_>,
+    defs: &[ParamDef],
+    match_names: &[&str],
+    name_hints: &[&str],
+    default: f64,
+) -> f64 {
+    find_aep_prop(grp, defs, match_names, name_hints)
+        .and_then(|n| n.static_value())
+        .and_then(|v| v.first().copied())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn scalar_keys(
+    node: &AepProp<'_, '_>,
+    tm: &TimeMap,
+    col: &mut Collector,
+) -> Vec<(f64, f64)> {
+    if !node.is_animated() {
+        return Vec::new();
+    }
+    let mut tmp = EcProp::new(0, "", "", Value::Scalar(0.0));
+    import_keys(node, Kind::EffectNumber(1.0), "Preset", "tmp", tm, &mut tmp, col);
+    let mut pts: Vec<(f64, f64)> = tmp
+        .keys
+        .iter()
+        .filter_map(|k| match k.value {
+            Value::Scalar(v) if v.is_finite() => Some((tick_to_secs(k.time), v)),
+            _ => None,
+        })
+        .collect();
+    if let Some(&(t0, _)) = pts.first() {
+        for (t, _) in &mut pts {
+            *t = (*t - t0).max(0.0);
+        }
+    }
+    pts
+}
+
+fn apply_mapped_scalar(
+    node: &AepProp<'_, '_>,
+    ec_param: &str,
+    tm: &TimeMap,
+    prop: &mut EcProp,
+    col: &mut Collector,
+    map_fn: impl Fn(f64) -> f64,
+) {
+    if let Some(vals) = node.static_value() {
+        if let Some(&raw) = vals.first() {
+            if raw.is_finite() {
+                prop.value = Value::Scalar(map_fn(raw));
+            }
+        }
+    }
+    if node.is_animated() {
+        import_keys(node, Kind::EffectNumber(1.0), "Preset", ec_param, tm, prop, col);
+        for k in &mut prop.keys {
+            if let Value::Scalar(v) = k.value {
+                if v.is_finite() {
+                    k.value = Value::Scalar(map_fn(v));
+                }
+            }
+        }
+    }
+    import_expression(node, prop, col);
+}
+
+fn js_envelope(keys: &[(f64, f64)], base: f64) -> String {
+    if keys.is_empty() {
+        return format!("var a = {:.5};", base);
+    }
+    let pairs: Vec<String> = keys
+        .iter()
+        .map(|(t, v)| format!("[{:.5},{:.5}]", t, v))
+        .collect();
+    format!(
+        "var k=[{}];var a=k[k.length-1][1];if(time<=k[0][0]){{a=k[0][1];}}else{{for(var i=0;i+1<k.length;i++){{if(time>=k[i][0]&&time<=k[i+1][0]){{var u=(time-k[i][0])/Math.max(1e-6,k[i+1][0]-k[i][0]);a=k[i][1]+(k[i+1][1]-k[i][1])*u;break;}}}}}}",
+        pairs.join(",")
+    )
+}
+
 fn import_plugin_fallback(
     match_name: &str,
     shown: &str,
@@ -413,57 +563,263 @@ fn import_plugin_fallback(
     col: &mut Collector,
 ) -> Option<PropGroup> {
     let size = [f64::from(comp_size.0), f64::from(comp_size.1)];
+    let (w, h) = (size[0], size[1]);
+
     match match_name {
-        "S_Sharpen" => {
-            let spec = effectcraft_effects::find("ec.blur.sharpen")?;
+        "ADBE Tile" => {
+            let spec = effectcraft_effects::find("ec.stylize.motiontile")?;
             let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
             group.enabled = enabled;
             if let Some(grp) = tdgp {
-                for pdef in defs {
-                    let lname = pdef.name.to_ascii_lowercase();
-                    if matches!(pdef.kind, 1 | 2 | 10)
-                        && (lname.contains("sharpen") || lname.contains("amount"))
-                    {
-                        if let Some(PropNode::Property(node)) = grp.get(&pdef.match_name) {
-                            if let Some(prop) = group.get_mut("amount") {
-                                if let Some(vals) = node.static_value() {
-                                    if let Some(&raw) = vals.first() {
-                                        if raw.is_finite() {
-                                            let scaled = if raw.abs() <= 5.0 {
-                                                raw * 100.0
-                                            } else {
-                                                raw
-                                            };
-                                            prop.value = Value::Scalar(scaled.clamp(0.0, 500.0));
-                                        }
-                                    }
-                                }
-                                if node.is_animated() {
-                                    import_keys(
-                                        &node,
-                                        Kind::EffectNumber(100.0),
-                                        "Preset",
-                                        "amount",
-                                        tm,
-                                        prop,
-                                        col,
-                                    );
-                                }
-                                import_expression(&node, prop, col);
-                            }
-                            break;
+                let mappings: &[(&[&str], &[&str], &str, Kind)] = &[
+                    (&["ADBE Tile-0001"], &["tile center"], "tileCenter", Kind::EffectPoint(w, h)),
+                    (&["ADBE Tile-0002"], &["tile width"], "tileWidth", Kind::EffectNumber(1.0)),
+                    (&["ADBE Tile-0003"], &["tile height"], "tileHeight", Kind::EffectNumber(1.0)),
+                    (&["ADBE Tile-0004"], &["output width"], "outputWidth", Kind::EffectNumber(1.0)),
+                    (&["ADBE Tile-0005"], &["output height"], "outputHeight", Kind::EffectNumber(1.0)),
+                    (&["ADBE Tile-0006"], &["mirror edges"], "mirrorEdges", Kind::EffectBool),
+                    (&["ADBE Tile-0007"], &["phase"], "phase", Kind::EffectNumber(1.0)),
+                    (&["ADBE Tile-0008"], &["horizontal phase shift"], "horizontalPhaseShift", Kind::EffectBool),
+                ];
+                for &(mns, hints, ec_param, kind) in mappings {
+                    if let Some(node) = find_aep_prop(grp, defs, mns, hints) {
+                        if let Some(prop) = group.get_mut(ec_param) {
+                            apply_node_to_prop(&node, kind, ec_param, tm, prop, col);
                         }
                     }
                 }
             }
             Some(group)
         }
+
+        "S_HueSatBright" => {
+            let spec = effectcraft_effects::find("ec.color.huesaturation")?;
+            let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
+            group.enabled = enabled;
+            if let Some(grp) = tdgp {
+                if let Some(node) = find_aep_prop(grp, defs, &["S_HueSatBright-0050"], &["hue shift", "hue"]) {
+                    if let Some(prop) = group.get_mut("hue") {
+                        apply_mapped_scalar(&node, "hue", tm, prop, col, |v| {
+                            if v.abs() <= 2.0 { v * 360.0 } else { v }
+                        });
+                    }
+                }
+                if let Some(node) = find_aep_prop(grp, defs, &["S_HueSatBright-0051"], &["saturation"]) {
+                    if let Some(prop) = group.get_mut("saturation") {
+                        apply_mapped_scalar(&node, "saturation", tm, prop, col, |v| {
+                            ((v - 1.0) * 100.0).clamp(-100.0, 100.0)
+                        });
+                    }
+                }
+                if let Some(node) = find_aep_prop(grp, defs, &["S_HueSatBright-0052"], &["brightness", "bright"]) {
+                    if let Some(prop) = group.get_mut("lightness") {
+                        apply_mapped_scalar(&node, "lightness", tm, prop, col, |v| {
+                            ((v - 1.0) * 100.0).clamp(-100.0, 100.0)
+                        });
+                    }
+                }
+            }
+            Some(group)
+        }
+
+        m if m.contains("LensBlur") || m == "ADBE Camera Lens Blur" => {
+            let spec = effectcraft_effects::find("ec.blur.cameralens")?;
+            let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
+            group.enabled = enabled;
+            if let Some(grp) = tdgp {
+                if let Some(node) = find_aep_prop(
+                    grp,
+                    defs,
+                    &["BCC6LensBlur-9961714", "ADBE Camera Lens Blur-0001"],
+                    &["iris scale", "blur radius", "scale"],
+                ) {
+                    if let Some(prop) = group.get_mut("blurRadius") {
+                        apply_mapped_scalar(&node, "blurRadius", tm, prop, col, |v| {
+                            v.abs().clamp(0.0, 500.0)
+                        });
+                    }
+                }
+                if let Some(node) = find_aep_prop(
+                    grp,
+                    defs,
+                    &["BCC6LensBlur-6029344"],
+                    &["iris curvature", "roundness"],
+                ) {
+                    if let Some(prop) = group.get_mut("irisProperties/irisRoundness") {
+                        apply_mapped_scalar(&node, "irisProperties/irisRoundness", tm, prop, col, |v| {
+                            v.clamp(0.0, 100.0)
+                        });
+                    }
+                }
+            }
+            Some(group)
+        }
+
+        "S_Shake" => {
+            let spec = effectcraft_effects::find("ec.distort.transform")?;
+            let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
+            group.enabled = enabled;
+            if let Some(grp) = tdgp {
+                let amp_node = find_aep_prop(grp, defs, &["S_Shake-0050"], &["amplitude"]);
+                let amp_base = amp_node
+                    .as_ref()
+                    .and_then(|n| n.static_value())
+                    .and_then(|v| v.first().copied())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                let amp_keys = amp_node
+                    .as_ref()
+                    .map(|n| scalar_keys(n, tm, col))
+                    .unwrap_or_default();
+
+                let freq = scalar_val(grp, defs, &["S_Shake-0051"], &["frequency"], 8.0).max(0.05);
+                let phase = scalar_val(grp, defs, &["S_Shake-0052"], &["phase"], 0.0);
+                let z_dist = scalar_val(grp, defs, &["S_Shake-0053"], &["z dist"], 1.0);
+
+                let x_rand = scalar_val(grp, defs, &["S_Shake-0059"], &["x rand amp"], 100.0);
+                let x_rfreq = scalar_val(grp, defs, &["S_Shake-0060"], &["x rand freq"], 1.0);
+                let x_wave = scalar_val(grp, defs, &["S_Shake-0061"], &["x wave amp"], 0.0);
+                let x_wfreq = scalar_val(grp, defs, &["S_Shake-0062"], &["x wave freq"], 0.5);
+                let x_phase = scalar_val(grp, defs, &["S_Shake-0063"], &["x phase"], 0.0);
+
+                let y_rand = scalar_val(grp, defs, &["S_Shake-0064"], &["y rand amp"], 100.0);
+                let y_rfreq = scalar_val(grp, defs, &["S_Shake-0065"], &["y rand freq"], 1.0);
+                let y_wave = scalar_val(grp, defs, &["S_Shake-0066"], &["y wave amp"], 0.0);
+                let y_wfreq = scalar_val(grp, defs, &["S_Shake-0067"], &["y wave freq"], 0.5);
+                let y_phase = scalar_val(grp, defs, &["S_Shake-0068"], &["y phase"], 0.0);
+
+                let z_rand = scalar_val(grp, defs, &["S_Shake-0069"], &["z rand amp"], 0.0);
+                let z_rfreq = scalar_val(grp, defs, &["S_Shake-0070"], &["z rand freq"], 1.0);
+                let z_wave = scalar_val(grp, defs, &["S_Shake-0071"], &["z wave amp"], 0.0);
+                let z_wfreq = scalar_val(grp, defs, &["S_Shake-0072"], &["z wave freq"], 0.5);
+                let z_phase = scalar_val(grp, defs, &["S_Shake-0073"], &["z phase"], 0.0);
+
+                let tilt_rand = scalar_val(grp, defs, &["S_Shake-0074"], &["tilt rand amp"], 0.0);
+                let tilt_rfreq = scalar_val(grp, defs, &["S_Shake-0075"], &["tilt rand freq"], 1.0);
+                let tilt_wave = scalar_val(grp, defs, &["S_Shake-0076"], &["tilt wave amp"], 0.0);
+                let tilt_wfreq = scalar_val(grp, defs, &["S_Shake-0077"], &["tilt wave freq"], 0.5);
+                let tilt_phase = scalar_val(grp, defs, &["S_Shake-0078"], &["tilt phase"], 0.0);
+
+                let env_js = js_envelope(&amp_keys, amp_base);
+
+                // Sapphire X/Y amp is typically in pixels (e.g. 50..300) or normalized (<= 2.0)
+                let scale_xy = |v: f64, dim: f64| if v.abs() <= 2.0 && v.abs() > 0.0 { v * dim * 0.25 } else { v * 0.5 };
+                let xr = scale_xy(x_rand, w);
+                let xw = scale_xy(x_wave, w);
+                let yr = scale_xy(y_rand, h);
+                let yw = scale_xy(y_wave, h);
+
+                if (xr.abs() + xw.abs() + yr.abs() + yw.abs()) > 1e-4 {
+                    if let Some(prop) = group.get_mut("position") {
+                        let expr = format!(
+                            "{env_js}\nvar tx=time*{:.4}+{:.4};var ty=time*{:.4}+{:.4};\nvar dx=a*({:.4}*(Math.sin(tx*6.28318+0.7)*0.55+Math.sin(tx*14.137+2.1)*0.30+Math.cos(tx*23.81+4.3)*0.15)+{:.4}*Math.sin(time*{:.4}*6.28318+{:.4}));\nvar dy=a*({:.4}*(Math.cos(ty*6.28318+1.9)*0.55+Math.sin(ty*11.938+3.4)*0.30+Math.sin(ty*19.47+0.5)*0.15)+{:.4}*Math.sin(time*{:.4}*6.28318+{:.4}));\n[value[0]+dx,value[1]+dy];",
+                            freq * x_rfreq.max(0.05),
+                            phase + x_phase,
+                            freq * y_rfreq.max(0.05),
+                            phase + y_phase,
+                            xr,
+                            xw,
+                            freq * x_wfreq,
+                            x_phase,
+                            yr,
+                            yw,
+                            freq * y_wfreq,
+                            y_phase
+                        );
+                        set_prop_expr(prop, expr);
+                    }
+                }
+
+                if (tilt_rand.abs() + tilt_wave.abs()) > 1e-4 {
+                    if let Some(prop) = group.get_mut("rotation") {
+                        let expr = format!(
+                            "{env_js}\nvar tt=time*{:.4}+{:.4};\nvalue+a*({:.4}*(Math.sin(tt*6.28318+1.1)*0.6+Math.cos(tt*13.7+2.8)*0.4)+{:.4}*Math.sin(time*{:.4}*6.28318+{:.4}));",
+                            freq * tilt_rfreq.max(0.05),
+                            phase + tilt_phase,
+                            tilt_rand,
+                            tilt_wave,
+                            freq * tilt_wfreq,
+                            tilt_phase
+                        );
+                        set_prop_expr(prop, expr);
+                    }
+                }
+
+                let base_scale = if z_dist.abs() > 0.05 { (100.0 / z_dist).clamp(5.0, 800.0) } else { 100.0 };
+                let has_z = (z_rand.abs() + z_wave.abs()) > 1e-4;
+                let z_expr = if has_z {
+                    Some(format!(
+                        "{env_js}\nvar tz=time*{:.4}+{:.4};\nvar dz=a*({:.4}*(Math.sin(tz*6.28318+0.4)*0.6+Math.cos(tz*12.3+1.7)*0.4)+{:.4}*Math.sin(time*{:.4}*6.28318+{:.4}));\nMath.max(5.0,value+dz*100.0);",
+                        freq * z_rfreq.max(0.05),
+                        phase + z_phase,
+                        z_rand,
+                        z_wave,
+                        freq * z_wfreq,
+                        z_phase
+                    ))
+                } else {
+                    None
+                };
+
+                for key in ["scaleWidth", "scaleHeight"] {
+                    if let Some(prop) = group.get_mut(key) {
+                        prop.value = Value::Scalar(base_scale);
+                        if let Some(ref expr) = z_expr {
+                            set_prop_expr(prop, expr.clone());
+                        }
+                    }
+                }
+            }
+            Some(group)
+        }
+
+        "S_BlurMoCurves" => {
+            let spec = effectcraft_effects::find("ec.distort.transform")?;
+            let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
+            group.enabled = enabled;
+            if let Some(grp) = tdgp {
+                if let Some(node) = find_aep_prop(grp, defs, &["S_BlurMoCurves-0050"], &["z dist"]) {
+                    for key in ["scaleWidth", "scaleHeight"] {
+                        if let Some(prop) = group.get_mut(key) {
+                            apply_mapped_scalar(&node, key, tm, prop, col, |v| {
+                                if v.abs() > 0.05 { (100.0 / v).clamp(5.0, 800.0) } else { 100.0 }
+                            });
+                        }
+                    }
+                }
+                if let Some(node) = find_aep_prop(grp, defs, &["S_BlurMoCurves-0051"], &["rotate"]) {
+                    if let Some(prop) = group.get_mut("rotation") {
+                        apply_node_to_prop(&node, Kind::EffectNumber(1.0), "rotation", tm, prop, col);
+                    }
+                }
+            }
+            Some(group)
+        }
+
+        "S_Sharpen" => {
+            let spec = effectcraft_effects::find("ec.blur.sharpen")?;
+            let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
+            group.enabled = enabled;
+            if let Some(grp) = tdgp {
+                if let Some(node) = find_aep_prop(grp, defs, &["S_Sharpen-0050"], &["sharpen", "amount"]) {
+                    if let Some(prop) = group.get_mut("amount") {
+                        apply_mapped_scalar(&node, "amount", tm, prop, col, |raw| {
+                            let scaled = if raw.abs() <= 5.0 { raw * 100.0 } else { raw };
+                            scaled.clamp(0.0, 500.0)
+                        });
+                    }
+                }
+            }
+            Some(group)
+        }
+
         "S_Glow" | "Deep Glow" => {
             let spec = effectcraft_effects::find("ec.stylize.glow")?;
             let mut group = effectcraft_effects::instantiate(spec, ids, shown, size);
             group.enabled = enabled;
             Some(group)
         }
+
         _ => None,
     }
 }
@@ -696,7 +1052,9 @@ pub fn import_ffx(
 '''
 
 
-def _build_apply_ffx_helper(has_retime: bool, has_bounds: bool, has_recent: bool, has_resolve: bool) -> str:
+def _build_apply_ffx_helper(
+    has_retime: bool, has_bounds: bool, has_recent: bool, has_resolve: bool
+) -> str:
     sizes_block = (
         """    let sizes: std::collections::BTreeMap<LayerId, [f64; 2]> = ids
         .iter()
@@ -737,12 +1095,14 @@ def _build_apply_ffx_helper(has_retime: bool, has_bounds: bool, has_recent: bool
     )
 
     recent_block = (
-        """{recent_block}"""
+        """    s.prefs.push_recent_preset(path);
+    s.save_prefs();
+    s.prefs_revision += 1;"""
         if has_recent
         else ""
     )
     resolve_line = (
-        "{resolve_line}"
+        "let resolved = resolve_effect_path(l, prop_path);"
         if has_resolve
         else "let resolved = prop_path.to_string();"
     )
@@ -753,9 +1113,7 @@ fn apply_ffx_preset(s: &mut Session, p: &Value, path: &str, bytes: &[u8]) -> Res
     if ids.is_empty() {{
         return Err(bad("anim.applyPreset", "select a layer"));
     }}
-    s.prefs.push_recent_preset(path);
-    s.save_prefs();
-    s.prefs_revision += 1;
+{recent_block}
 
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -813,7 +1171,7 @@ fn apply_ffx_preset(s: &mut Session, p: &Value, path: &str, bytes: &[u8]) -> Res
                 }}
             }}
             for (prop_path, src) in &ffx.props {{
-                let resolved = resolve_effect_path(l, prop_path);
+                {resolve_line}
                 match l.props.prop_mut(&resolved) {{
                     Some(pr)
                         if std::mem::discriminant(&pr.value)
@@ -849,9 +1207,14 @@ fn apply_ffx_preset(s: &mut Session, p: &Value, path: &str, bytes: &[u8]) -> Res
 def patch_aep_import(src: Path) -> None:
     effect_map_rs = src / "crates/aep/src/container/effect_map.rs"
     table_rs = extract_effect_table(effect_map_rs)
+    set_expr_rs = detect_set_expr_fn(src)
+    tick_secs_rs = detect_tick_to_secs_fn(src)
+
     ffx_rs = src / "crates/aep/src/import/ffx.rs"
     ffx_rs.write_text(
-        FFX_RS_TEMPLATE.replace("__FFX_EFFECTS_TABLE__", table_rs),
+        FFX_RS_TEMPLATE.replace("__FFX_EFFECTS_TABLE__", table_rs)
+        .replace("__SET_EXPR_FN__", set_expr_rs)
+        .replace("__TICK_TO_SECS_FN__", tick_secs_rs),
         encoding="utf-8",
     )
 
@@ -881,6 +1244,7 @@ def patch_engine_animation(src: Path) -> None:
                 1,
             )
             engine_cargo.write_text(ctext, encoding="utf-8")
+
     patched = False
     for rel in (
         "crates/engine/src/cmd/animation.rs",
@@ -901,12 +1265,16 @@ def patch_engine_animation(src: Path) -> None:
             has_bounds = "effectcraft_render::effect_bounds(" in text
             has_recent = "push_recent_preset(" in text
             has_resolve = "resolve_effect_path(" in text
-            helper = _build_apply_ffx_helper(has_retime, has_bounds, has_recent, has_resolve)
+            helper = _build_apply_ffx_helper(
+                has_retime, has_bounds, has_recent, has_resolve
+            )
 
             fn_idx = text.find("fn apply_preset(")
             json_idx = text.find("serde_json::from_slice(&bytes)", fn_idx)
             if json_idx < 0:
-                raise RuntimeError(f"Could not find serde_json::from_slice(&bytes) in {anim_rs}")
+                raise RuntimeError(
+                    f"Could not find serde_json::from_slice(&bytes) in {anim_rs}"
+                )
             line_start = text.rfind("\n", 0, json_idx) + 1
             indent = text[line_start:json_idx]
             ffx_branch = (
@@ -955,7 +1323,7 @@ def patch_all(src_dir: Path) -> None:
     patch_aep_import(src)
     patch_engine_animation(src)
     patch_ui(src)
-    print("[patch_effectcraft_ffx] Applied .ffx preset support")
+    print("[patch_effectcraft_ffx] Applied .ffx preset support (with shake/tile/blur/color fallbacks)")
 
 
 if __name__ == "__main__":

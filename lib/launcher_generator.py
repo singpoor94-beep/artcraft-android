@@ -3712,7 +3712,7 @@ PERSIST_RECIPES = {
 # listed here only so the builder's table is complete (its adapter's copy is the one that runs).
 # `@UI@`/`@ENGINE@` are filled in like the recipes above.
 UI_SCALE_BOOTSTRAP = {
-    "effectcraft": '''let _ = inner.session.execute("prefs.set", serde_json::json!({"key": "appearance.uiScale", "value": "75"}));''',
+    "effectcraft": '''let __ec_ui_scale = std::env::var("EFFECTCRAFT_UI_SCALE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "75".to_string()); let _ = inner.session.execute("prefs.set", serde_json::json!({"key": "appearance.uiScale", "value": __ec_ui_scale}));''',
     # FilmCraft's uiScale is absolute pixels-per-point ("100" = 1 px/pt), like PhotoCraft ("150")
     # and WordCraft (150%); "75" made mobile UI tiny, so high-density screens get "150".
     "filmcraft": '''let _ = inner.session.execute("prefs.set", serde_json::json!({"key": "appearance.uiScale", "value": "150"}));''',
@@ -6096,6 +6096,34 @@ impl eframe::App for AndroidShell {{
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(android_app: android_activity::AndroidApp) {{
+    // EffectCraft Rust panic recorder (feeds Crash Report Viewer)
+    {{
+        let __ec_prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {{
+            if let Ok(dir) = std::env::var("EFFECTCRAFT_CRASH_DIR") {{
+                let _ = std::fs::create_dir_all(&dir);
+                let thr = std::thread::current();
+                let tname = thr.name().unwrap_or("unnamed");
+                let loc = info.location().map(|l| format!("{{}}:{{}}:{{}}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".into());
+                let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {{
+                    (*s).to_string()
+                }} else if let Some(s) = info.payload().downcast_ref::<String>() {{
+                    s.clone()
+                }} else {{
+                    "non-string panic payload".to_string()
+                }};
+                let nl = char::from(10u8);
+                let bt = std::backtrace::Backtrace::force_capture();
+                let body = format!(
+                    "Thread: {{0}}{{4}}Location: {{1}}{{4}}Message: {{2}}{{4}}{{4}}Backtrace:{{4}}{{3}}{{4}}",
+                    tname, loc, msg, bt, nl
+                );
+                let _ = std::fs::write(std::path::Path::new(&dir).join("rust_panic.txt"), body);
+            }}
+            __ec_prev_hook(info);
+        }}));
+    }}
+
     // A panic's backtrace, to see where the Vulkan surface is created.
     #[allow(unused_unsafe)]
     unsafe {{
@@ -6196,6 +6224,34 @@ fn android_main(android_app: android_activity::AndroidApp) {{
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(android_app: android_activity::AndroidApp) {{
+    // EffectCraft Rust panic recorder (feeds Crash Report Viewer)
+    {{
+        let __ec_prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {{
+            if let Ok(dir) = std::env::var("EFFECTCRAFT_CRASH_DIR") {{
+                let _ = std::fs::create_dir_all(&dir);
+                let thr = std::thread::current();
+                let tname = thr.name().unwrap_or("unnamed");
+                let loc = info.location().map(|l| format!("{{}}:{{}}:{{}}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".into());
+                let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {{
+                    (*s).to_string()
+                }} else if let Some(s) = info.payload().downcast_ref::<String>() {{
+                    s.clone()
+                }} else {{
+                    "non-string panic payload".to_string()
+                }};
+                let nl = char::from(10u8);
+                let bt = std::backtrace::Backtrace::force_capture();
+                let body = format!(
+                    "Thread: {{0}}{{4}}Location: {{1}}{{4}}Message: {{2}}{{4}}{{4}}Backtrace:{{4}}{{3}}{{4}}",
+                    tname, loc, msg, bt, nl
+                );
+                let _ = std::fs::write(std::path::Path::new(&dir).join("rust_panic.txt"), body);
+            }}
+            __ec_prev_hook(info);
+        }}));
+    }}
+
     // A panic's backtrace, to see where the Vulkan surface is created.
     #[allow(unused_unsafe)]
     unsafe {{
