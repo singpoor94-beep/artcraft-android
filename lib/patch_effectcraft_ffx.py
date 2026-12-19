@@ -212,6 +212,7 @@ def detect_set_expr_fn(src: Path) -> str:
                     return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{ctor.group(1)}(src)); }}"
                 if "{" in rhs:
                     body = re.sub(r"\b(src|text|expr|s|code)\b", "src", rhs, count=1)
+                    body = re.sub(r"\benabled\b(?:\s*:\s*[^,}\s]+)?", "enabled: true", body)
                     return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{body}); }}"
     return "fn set_prop_expr(prop: &mut EcProp, src: String) { prop.expr = Some(src); }"
 
