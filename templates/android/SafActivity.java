@@ -1319,6 +1319,7 @@ public final class __CLASS__ extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        if (getClass().getSimpleName().toLowerCase(java.util.Locale.US).contains("effectcraft") || (getPackageName() != null && getPackageName().toLowerCase(java.util.Locale.US).contains("effectcraft"))) { try { android.system.Os.setenv("EFFECTCRAFT_REBOUND", "1", true); android.system.Os.setenv("EFFECTCRAFT_REBOUND_DIR", getFilesDir().getAbsolutePath(), true); } catch (Throwable ignored) {} } // EFFECTCRAFT_REBOUND_ENV
         super.onCreate(savedInstanceState);
         if (getClass().getSimpleName().toLowerCase(java.util.Locale.US).contains("effectcraft") || (getPackageName() != null && getPackageName().toLowerCase(java.util.Locale.US).contains("effectcraft"))) { setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); } // EFFECTCRAFT_LANDSCAPE_ONLY
         getWindow().getDecorView().setFilterTouchesWhenObscured(true);
