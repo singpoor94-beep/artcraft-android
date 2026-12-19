@@ -1374,6 +1374,7 @@ public final class __CLASS__ extends NativeActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) EffectCraftTools.ensureOverlayAttached(this);
         if (hasFocus) {
             refreshWindowInsets();
             applyImmersiveFullscreen();
@@ -2407,10 +2408,15 @@ final class EffectCraftTools {
 
     private static volatile boolean sInstalled = false;
 
-    static void onActivityCreate(final android.app.Activity activity) {
-        if (activity == null) return;
+    private static boolean isEffectCraft(android.app.Activity activity) {
+        if (activity == null) return false;
         String cls = activity.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
-        if (!cls.contains("effectcraft")) return;
+        String pkg = activity.getPackageName() != null ? activity.getPackageName().toLowerCase(java.util.Locale.US) : "";
+        return cls.contains("effectcraft") || pkg.contains("effectcraft");
+    }
+
+    static void onActivityCreate(final android.app.Activity activity) {
+        if (!isEffectCraft(activity)) return;
 
         android.content.SharedPreferences sp = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
         int savedScale = sp.getInt(KEY_UI_SCALE, 75);
@@ -2426,16 +2432,28 @@ final class EffectCraftTools {
 
         android.view.View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
         if (decor != null) {
-            decor.post(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        new OverlayController(activity).attach();
-                    } catch (Throwable t) {
-                        recordCrash(activity, "OVERLAY_INIT_ERROR", stackTraceOf(t));
-                    }
-                }
-            });
+            Runnable attachTask = new Runnable() {
+                @Override public void run() { ensureOverlayAttached(activity); }
+            };
+            decor.post(attachTask);
+            decor.postDelayed(attachTask, 600L);
+            decor.postDelayed(attachTask, 1800L);
+        }
+    }
+
+    static void ensureOverlayAttached(final android.app.Activity activity) {
+        if (!isEffectCraft(activity) || activity.isFinishing()) return;
+        android.view.View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (!(decor instanceof android.view.ViewGroup)) return;
+        android.view.View existing = decor.findViewWithTag("ec_mobile_overlay_root");
+        if (existing != null) {
+            existing.bringToFront();
+            return;
+        }
+        try {
+            new OverlayController(activity).attach();
+        } catch (Throwable t) {
+            recordCrash(activity, "OVERLAY_INIT_ERROR", stackTraceOf(t));
         }
     }
 
@@ -2472,11 +2490,8 @@ final class EffectCraftTools {
 
         java.io.File cleanFlag = new java.io.File(dir, "clean_restart.flag");
         boolean wasCleanRestart = cleanFlag.exists();
-        if (wasCleanRestart) {
-            cleanFlag.delete();
-        }
+        if (wasCleanRestart) cleanFlag.delete();
 
-        // 1. Collect Rust panic report written by android_main panic hook
         java.io.File rustPanic = new java.io.File(dir, "rust_panic.txt");
         if (rustPanic.exists() && rustPanic.length() > 0) {
             String content = readFileText(rustPanic, 65536);
@@ -2486,7 +2501,6 @@ final class EffectCraftTools {
             }
         }
 
-        // 2. Collect Android 11+ native crashes / force-closes / ANRs / OOMs
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             try {
                 android.app.ActivityManager am = (android.app.ActivityManager) activity.getSystemService(android.content.Context.ACTIVITY_SERVICE);
@@ -2554,7 +2568,7 @@ final class EffectCraftTools {
             String now = formatTime(System.currentTimeMillis());
             StringBuilder report = new StringBuilder();
             report.append("========================================\n");
-            report.append("EffectCraft Crash Report (Mod: DJYTOFC)\n");
+            report.append("EffectCraft Rebound Crash Report (Mod: DJYTOFC)\n");
             report.append("========================================\n");
             report.append("Type: ").append(kind).append("\n");
             report.append("Time: ").append(now).append("\n");
@@ -2583,23 +2597,19 @@ final class EffectCraftTools {
             writeFileText(new java.io.File(dir, "last_crash.txt"), text);
 
             java.io.File[] files = listCrashFiles(dir);
-            for (int i = 12; i < files.length; i++) {
-                files[i].delete();
-            }
+            for (int i = 12; i < files.length; i++) files[i].delete();
         } catch (Throwable ignored) {}
     }
 
     private static java.io.File[] listCrashFiles(java.io.File dir) {
         java.io.File[] files = dir.listFiles(new java.io.FilenameFilter() {
-            @Override
-            public boolean accept(java.io.File d, String name) {
+            @Override public boolean accept(java.io.File d, String name) {
                 return name.startsWith("crash_") && name.endsWith(".txt");
             }
         });
         if (files == null) return new java.io.File[0];
         java.util.Arrays.sort(files, new java.util.Comparator<java.io.File>() {
-            @Override
-            public int compare(java.io.File a, java.io.File b) {
+            @Override public int compare(java.io.File a, java.io.File b) {
                 return Long.compare(b.lastModified(), a.lastModified());
             }
         });
@@ -2653,7 +2663,7 @@ final class EffectCraftTools {
         scroller.setBackground(roundRect(0xFF1A1A1A, 0xFF333333, dp(activity, 6)));
         scroller.addView(logView);
         android.widget.LinearLayout.LayoutParams scLp = new android.widget.LinearLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 260));
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 200));
         box.addView(scroller, scLp);
 
         final Runnable refresh = new Runnable() {
@@ -2687,7 +2697,7 @@ final class EffectCraftTools {
         navRow.addView(makeActionBtn(activity, "Live Log", 0xFF242424, new android.view.View.OnClickListener() {
             @Override
             public void onClick(android.view.View v) {
-                String live = "EffectCraft Live Diagnostic Log (Mod: DJYTOFC)\nDevice: "
+                String live = "EffectCraft Rebound Live Log (Mod: DJYTOFC)\nDevice: "
                         + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
                         + " | Android " + android.os.Build.VERSION.RELEASE + "\n\n"
                         + captureAppLogcat(140);
@@ -2724,7 +2734,7 @@ final class EffectCraftTools {
                 String txt = logView.getText().toString();
                 android.content.Intent share = new android.content.Intent(android.content.Intent.ACTION_SEND);
                 share.setType("text/plain");
-                share.putExtra(android.content.Intent.EXTRA_SUBJECT, "EffectCraft Crash Report");
+                share.putExtra(android.content.Intent.EXTRA_SUBJECT, "EffectCraft Rebound Crash Report");
                 share.putExtra(android.content.Intent.EXTRA_TEXT, txt);
                 activity.startActivity(android.content.Intent.createChooser(share, "Send Crash Report to Admin"));
             }
@@ -2825,9 +2835,12 @@ final class EffectCraftTools {
         });
         box.addView(opBar);
 
+        android.widget.ScrollView wrap = new android.widget.ScrollView(activity);
+        wrap.addView(box);
+
         final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(
                 activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setView(box)
+                .setView(wrap)
                 .create();
 
         android.widget.LinearLayout actions = new android.widget.LinearLayout(activity);
@@ -2920,10 +2933,28 @@ final class EffectCraftTools {
         }
 
         void attach() {
-            android.view.View content = activity.findViewById(android.R.id.content);
-            if (!(content instanceof android.widget.FrameLayout)) return;
-            root = (android.widget.FrameLayout) content;
-            if (root.findViewWithTag("ec_mobile_overlay_bar") != null) return;
+            android.view.View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            android.view.ViewGroup host = (decor instanceof android.view.ViewGroup)
+                    ? (android.view.ViewGroup) decor
+                    : (android.view.ViewGroup) activity.findViewById(android.R.id.content);
+            if (host == null) return;
+            android.view.View existing = host.findViewWithTag("ec_mobile_overlay_root");
+            if (existing != null) {
+                existing.bringToFront();
+                return;
+            }
+
+            root = new android.widget.FrameLayout(activity);
+            root.setTag("ec_mobile_overlay_root");
+            root.setClickable(false);
+            root.setFocusable(false);
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                root.setElevation(dp(activity, 24));
+                root.setZ(dp(activity, 24));
+            }
+            host.addView(root, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
 
             android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
             cursorX = dm.widthPixels * 0.5f;
@@ -2957,7 +2988,7 @@ final class EffectCraftTools {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                     android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
-            mdLp.rightMargin = dp(activity, 8);
+            mdLp.rightMargin = dp(activity, 10);
             root.addView(mouseDock, mdLp);
 
             toolbar = buildToolbar();
@@ -2966,16 +2997,18 @@ final class EffectCraftTools {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                     android.view.Gravity.TOP | android.view.Gravity.END);
-            barLp.topMargin = dp(activity, 34);
-            barLp.rightMargin = dp(activity, 8);
+            barLp.topMargin = dp(activity, 6);
+            barLp.rightMargin = dp(activity, 10);
             root.addView(toolbar, barLp);
+
+            root.bringToFront();
         }
 
         private android.widget.LinearLayout buildToolbar() {
             final android.widget.LinearLayout bar = new android.widget.LinearLayout(activity);
             bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            bar.setBackground(roundRect(0xD8141414, 0x55FFFFFF, dp(activity, 14)));
+            bar.setBackground(roundRect(0xE6141414, 0x77FFFFFF, dp(activity, 14)));
             bar.setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3));
             bar.setElevation(dp(activity, 8));
 
@@ -3026,7 +3059,7 @@ final class EffectCraftTools {
         private android.widget.LinearLayout buildMouseDock() {
             android.widget.LinearLayout dock = new android.widget.LinearLayout(activity);
             dock.setOrientation(android.widget.LinearLayout.VERTICAL);
-            dock.setBackground(roundRect(0xD8141414, 0x44FFFFFF, dp(activity, 10)));
+            dock.setBackground(roundRect(0xE0141414, 0x55FFFFFF, dp(activity, 10)));
             dock.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
             dock.setElevation(dp(activity, 8));
 
@@ -3321,9 +3354,7 @@ final class EffectCraftTools {
                     movedDist += Math.hypot(dx, dy);
 
                     if (count >= 2) {
-                        if (Math.abs(dy) > 2f) {
-                            scrollAtCursor(dy / dp(activity, 24));
-                        }
+                        if (Math.abs(dy) > 2f) scrollAtCursor(dy / dp(activity, 24));
                     } else {
                         int maxW = Math.max(1, root.getWidth());
                         int maxH = Math.max(1, root.getHeight());
@@ -3340,11 +3371,7 @@ final class EffectCraftTools {
                 } else if (act == android.view.MotionEvent.ACTION_UP || act == android.view.MotionEvent.ACTION_CANCEL) {
                     long dur = ev.getEventTime() - downMs;
                     if (dur < 280L && movedDist < dp(activity, 12)) {
-                        if (maxPointers >= 2) {
-                            clickAtCursor(true);
-                        } else {
-                            clickAtCursor(false);
-                        }
+                        clickAtCursor(maxPointers >= 2);
                     }
                     return true;
                 }
@@ -3389,11 +3416,7 @@ final class EffectCraftTools {
             stroke.setStrokeWidth(1.6f * scale);
         }
 
-        void setPos(float nx, float ny) {
-            x = nx;
-            y = ny;
-            invalidate();
-        }
+        void setPos(float nx, float ny) { x = nx; y = ny; invalidate(); }
 
         @Override
         protected void onDraw(android.graphics.Canvas c) {

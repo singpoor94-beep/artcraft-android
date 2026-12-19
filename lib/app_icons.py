@@ -320,6 +320,72 @@ def _write_legacy(source: Path, work, res_dir: Path) -> None:
         base.resize((size, size), Image.LANCZOS).save(out_png)
 
 
+# === EFFECTCRAFT_REBOUND_ICON_BADGE_BEGIN ===
+def _apply_rebound_badge(img, adaptive: bool = True):
+    """Stamp a subtle monochrome top-left 'R' badge inside the icon safe zone."""
+    Image, ImageDraw = _pillow()
+    out = img.convert("RGBA")
+    w, h = out.size
+
+    # Adaptive icons use a 108dp canvas with a 72dp visible circle (36dp radius from center 54,54).
+    # Center (32%, 32%) with radius 6.4% puts outer edge at ~34.4dp (< 36dp circle mask).
+    if adaptive:
+        cx, cy, r = w * 0.320, h * 0.320, max(4.0, w * 0.064)
+    else:
+        cx, cy, r = w * 0.225, h * 0.225, max(3.0, w * 0.095)
+
+    tw = max(16, int(round(r * 2.5)))
+    S = tw * 4
+    C = S * 0.5
+    R = S * 0.42
+
+    tile = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    td = ImageDraw.Draw(tile)
+    rim = max(2, int(round(S * 0.032)))
+    td.ellipse(
+        [C - R, C - R, C + R, C + R],
+        fill=(16, 18, 24, 218),
+        outline=(255, 255, 255, 110),
+        width=rim,
+    )
+
+    # Geometric uppercase 'R' via anti-aliased L mask (no system font required)
+    mask = Image.new("L", (S, S), 0)
+    md = ImageDraw.Draw(mask)
+    sw = max(4.0, R * 0.22)
+    x0 = C - R * 0.36
+    y0 = C - R * 0.48
+    y2 = C + R * 0.48
+    y1 = y0 + (y2 - y0) * 0.54
+    r_out = (y1 - y0) * 0.5
+    r_in = max(1.0, r_out - sw)
+    cx_b = max(x0 + sw, C + R * 0.38 - r_out)
+
+    md.rectangle([x0, y0, x0 + sw, y2], fill=255)
+    md.rectangle([x0, y0, cx_b, y1], fill=255)
+    md.ellipse([cx_b - r_out, y0, cx_b + r_out, y1], fill=255)
+    md.rectangle([x0 + sw, y0 + sw, cx_b, y1 - sw], fill=0)
+    md.ellipse([cx_b - r_in, y0 + sw, cx_b + r_in, y1 - sw], fill=0)
+
+    leg_tl = cx_b - sw * 0.42
+    leg_tr = leg_tl + sw * 1.12
+    leg_br = C + R * 0.42
+    leg_bl = leg_br - sw * 1.15
+    md.polygon(
+        [(leg_tl, y1 - sw * 0.45), (leg_tr, y1 - sw * 0.45), (leg_br, y2), (leg_bl, y2)],
+        fill=255,
+    )
+
+    glyph = Image.new("RGBA", (S, S), (245, 248, 255, 248))
+    tile.paste(glyph, (0, 0), mask)
+    small = tile.resize((tw, tw), Image.LANCZOS)
+
+    px = max(0, int(round(cx - tw * 0.5)))
+    py = max(0, int(round(cy - tw * 0.5)))
+    out.alpha_composite(small, (px, py))
+    return out
+# === EFFECTCRAFT_REBOUND_ICON_BADGE_END ===
+
 def generate(src: Path, app: str, res_dir: Path, explicit: Path = None) -> Path:
     """Build every launcher-icon resource for `app` into `res_dir`; return the source
     artwork that was used."""
@@ -346,6 +412,14 @@ def generate(src: Path, app: str, res_dir: Path, explicit: Path = None) -> Path:
         _BG_XML.format(color=color)
     )
     (res_dir / "drawable-xxxhdpi").mkdir(parents=True, exist_ok=True)
+    # Apply subtle top-left R badge for EffectCraft Rebound
+    if app == "effectcraft":
+        foreground = _apply_rebound_badge(foreground, adaptive=True)
+        for _legacy_png in sorted(res_dir.glob("mipmap-*/ic_launcher.png")):
+            with Image.open(_legacy_png) as _lim:
+                _badged = _apply_rebound_badge(_lim, adaptive=False)
+            _badged.save(_legacy_png)
+    # End R badge
     foreground.save(res_dir / "drawable-xxxhdpi" / "ic_launcher_foreground.png")
     anydpi = res_dir / "mipmap-anydpi-v26"
     anydpi.mkdir(parents=True, exist_ok=True)

@@ -144,6 +144,22 @@ def manifest_xml(android_meta):
                 lines.append(f'        <package android:name="{_esc(query["package"])}" />')
         lines.append("    </queries>")
 
+    # === EFFECTCRAFT_REBOUND_MANIFEST_BEGIN ===
+    _ec_pkg = str(android_meta.get("package") or "")
+    _ec_lbl = str((android_meta.get("application") or {}).get("label") or "")
+    _ec_acts = " ".join(str(_a.get("name") or "") for _a in (_as_list(android_meta.get("activity")) or []))
+    if "effectcraft" in f"{_ec_pkg} {_ec_lbl} {_ec_acts}".lower():
+        android_meta = dict(android_meta)
+        _ec_app = dict(android_meta.get("application") or {})
+        _ec_app["label"] = "EffectCraft Rebound"
+        android_meta["application"] = _ec_app
+        _ec_new_acts = []
+        for _a in (_as_list(android_meta.get("activity")) or [{}]):
+            _ac = dict(_a)
+            _ac["orientation"] = "sensorLandscape"
+            _ec_new_acts.append(_ac)
+        android_meta["activity"] = _ec_new_acts
+    # === EFFECTCRAFT_REBOUND_MANIFEST_END ===
     application = android_meta.get("application") or {}
     app_attrs = [
         f'{attr}="{_esc(application[key])}"'
