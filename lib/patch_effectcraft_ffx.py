@@ -200,6 +200,44 @@ def extract_effect_table(effect_map_rs: Path) -> str:
 
 
 def detect_set_expr_fn(src: Path) -> str:
+    proj_dir = src / "crates/project/src"
+    if proj_dir.is_dir():
+        for f in sorted(proj_dir.rglob("*.rs")):
+            t = f.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"pub\s+struct\s+Expression\s*\{", t)
+            if not m:
+                continue
+            close_idx = _find_matching(t, m.end() - 1, "{", "}")
+            if close_idx < 0:
+                continue
+            body = t[m.end() : close_idx]
+            inits: list[str] = []
+            for raw_line in body.splitlines():
+                line = raw_line.split("//", 1)[0].strip()
+                if not line or line.startswith("#"):
+                    continue
+                fm = re.match(
+                    r"(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,]+)",
+                    line,
+                )
+                if not fm:
+                    continue
+                fname, ftype = fm.group(1), fm.group(2).strip().rstrip(",")
+                if ftype == "String":
+                    inits.append(f"{fname}: src")
+                elif ftype == "bool":
+                    inits.append(f"{fname}: true")
+                elif ftype.startswith("Option<"):
+                    inits.append(f"{fname}: None")
+                else:
+                    inits.append(f"{fname}: Default::default()")
+            if inits:
+                fields = ", ".join(inits)
+                return (
+                    "fn set_prop_expr(prop: &mut EcProp, src: String) { "
+                    f"prop.expr = Some(effectcraft_project::Expression {{ {fields} }}); }}"
+                )
+
     props_rs = src / "crates/aep/src/import/props.rs"
     if props_rs.is_file():
         t = props_rs.read_text(encoding="utf-8", errors="ignore")
@@ -211,8 +249,15 @@ def detect_set_expr_fn(src: Path) -> str:
                 if ctor:
                     return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{ctor.group(1)}(src)); }}"
                 if "{" in rhs:
-                    body = re.sub(r"\b(src|text|expr|s|code)\b", "src", rhs, count=1)
-                    body = re.sub(r"\benabled\b(?:\s*:\s*[^,}\s]+)?", "enabled: true", body)
+                    body = re.sub(
+                        r"\b(source|src|text|expr|code|body|script)\b\s*(?!:)",
+                        r"\1: src",
+                        rhs,
+                        count=1,
+                    )
+                    body = re.sub(
+                        r"\benabled\b(?:\s*:\s*[^,}\s]+)?", "enabled: true", body
+                    )
                     return f"fn set_prop_expr(prop: &mut EcProp, src: String) {{ prop.expr = Some(effectcraft_project::{body}); }}"
     return "fn set_prop_expr(prop: &mut EcProp, src: String) { prop.expr = Some(src); }"
 
