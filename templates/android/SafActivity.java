@@ -1320,6 +1320,7 @@ public final class __CLASS__ extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getClass().getSimpleName().toLowerCase(java.util.Locale.US).contains("effectcraft") || (getPackageName() != null && getPackageName().toLowerCase(java.util.Locale.US).contains("effectcraft"))) { setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); } // EFFECTCRAFT_LANDSCAPE_ONLY
         getWindow().getDecorView().setFilterTouchesWhenObscured(true);
         setupAudioRouting();
         extractAssetsIfNeeded();
